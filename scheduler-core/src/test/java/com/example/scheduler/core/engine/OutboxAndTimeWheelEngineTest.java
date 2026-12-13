@@ -11,6 +11,8 @@ import com.example.scheduler.core.producer.JobProducer;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.ReturnedMessage;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -207,7 +209,8 @@ class OutboxAndTimeWheelEngineTest {
 
         TimeWheelScheduleEngine engine = new TimeWheelScheduleEngine(
                 jdbcTemplate, txManager, outboxService, jobProducer, engineProperties);
-        OutboxRelayService relayService = new OutboxRelayService(jdbcTemplate, outboxService, jobProducer, engineProperties);
+        OutboxRelayService relayService = new OutboxRelayService(
+                jdbcTemplate, txManager, outboxService, jobProducer, engineProperties, null);
 
         try {
             List<OutboxRecord> records = engine.preReadOnce(now);
@@ -338,5 +341,130 @@ class OutboxAndTimeWheelEngineTest {
         } finally {
             engine.stop();
         }
+    }
+
+    @Test
+    void unroutableMessageReturnedByBrokerIsNeverMarkedSent() {
+        doAnswer(invocation -> {
+            CorrelationData cd = invocation.getArgument(3);
+            cd.setReturned(new ReturnedMessage(
+                    new Message("{}".getBytes()),
+                    312,
+                    "NO_ROUTE",
+                    "scheduler.job.exchange",
+                    "scheduler.job.route.unknown-app"));
+            cd.getFuture().complete(new CorrelationData.Confirm(true, null));
+            return null;
+        }).when(rabbitTemplate).convertAndSend(anyString(), anyString(), anyString(), any(CorrelationData.class));
+
+        long now = System.currentTimeMillis();
+        Timestamp ts = Timestamp.valueOf(LocalDateTime.now());
+        jdbcTemplate.update(
+                "INSERT INTO job_info(job_name, app_name, cron, handler_name, param, status, retry_count, timeout, "
+                        + "shard_total, next_trigger_time, misfire_strategy, create_time, update_time) "
+                        + "VALUES('app-job','unknown-app','0 0/1 * * * *','emailJob','',1,0,10,1,?,'FIRE_ONCE',?,?)",
+                now - 100L, ts, ts);
+
+        TimeWheelScheduleEngine engine = new TimeWheelScheduleEngine(
+                jdbcTemplate, txManager, outboxService, jobProducer, engineProperties);
+        try {
+            List<OutboxRecord> records = engine.preReadOnce(now);
+            assertThat(records).hasSize(1);
+            assertThat(records.get(0).routingKey()).isEqualTo("scheduler.job.route.unknown-app");
+            assertThat(jobProducer.getUnroutableCount()).isEqualTo(1L);
+
+            Integer outboxStatus = jdbcTemplate.queryForObject(
+                    "SELECT status FROM job_outbox WHERE id = ?", Integer.class, records.get(0).outboxId());
+            assertThat(outboxStatus).isEqualTo(OutboxStatus.INIT);
+        } finally {
+            engine.stop();
+        }
+    }
+
+    @Test
+    void unboundedJobWithFreshHeartbeatLeaseIsNeverFalseKilledByZombieReaper() {
+        Set<String> published = ConcurrentHashMap.newKeySet();
+        stubRabbitAck(published, new AtomicBoolean(true));
+
+        engineProperties.setUnboundedLeaseGraceMs(45_000L);
+        long now = System.currentTimeMillis();
+        Timestamp ts = Timestamp.valueOf(LocalDateTime.now());
+
+        // timeout = 0 (unbounded batch job)
+        jdbcTemplate.update(
+                "INSERT INTO job_info(id, job_name, app_name, cron, handler_name, param, status, retry_count, timeout, "
+                        + "shard_total, next_trigger_time, misfire_strategy, create_time, update_time) "
+                        + "VALUES(30,'long-etl','etl-svc','0 0/1 * * * *','etlJob','',1,1,0,1,0,'FIRE_ONCE',?,?)",
+                ts, ts);
+
+        // Running for 10 minutes, but heartbeat_time_ms was renewed 5s ago -> MUST stay RUNNING
+        jdbcTemplate.update(
+                "INSERT INTO job_log(id, job_id, app_name, worker, shard_index, shard_total, attempt, trigger_time, "
+                        + "start_time_ms, heartbeat_time_ms, status, version) "
+                        + "VALUES(2001, 30, 'etl-svc', 'worker-alive', 0, 1, 0, ?, ?, ?, ?, 1)",
+                now - 600_000L, now - 600_000L, now - 5_000L, JobLogStatus.RUNNING);
+
+        // Running for 10 minutes, heartbeat expired 60s ago (> 45s lease grace) -> MUST be reaped & retried
+        jdbcTemplate.update(
+                "INSERT INTO job_log(id, job_id, app_name, worker, shard_index, shard_total, attempt, trigger_time, "
+                        + "start_time_ms, heartbeat_time_ms, status, version) "
+                        + "VALUES(2002, 30, 'etl-svc', 'worker-dead', 0, 1, 0, ?, ?, ?, ?, 1)",
+                now - 600_000L, now - 600_000L, now - 60_000L, JobLogStatus.RUNNING);
+
+        ZombieJobReaper reaper = new ZombieJobReaper(jdbcTemplate, txManager, outboxService, jobProducer, engineProperties);
+        ZombieJobReaper.ReapSummary summary = reaper.reapOnce(now);
+
+        assertThat(summary.reapedRunning()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM job_log WHERE id = 2001", Integer.class))
+                .isEqualTo(JobLogStatus.RUNNING);
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM job_log WHERE id = 2002", Integer.class))
+                .isEqualTo(JobLogStatus.WAITING);
+        String recoveryRoutingKey = jdbcTemplate.queryForObject(
+                "SELECT routing_key FROM job_outbox WHERE log_id = 2002", String.class);
+        assertThat(recoveryRoutingKey).isEqualTo("scheduler.job.route.etl-svc");
+    }
+
+    @Test
+    void dataRetentionCleanerPurgesOnlyExpiredTerminalRows() {
+        long now = System.currentTimeMillis();
+        Timestamp oldTs = Timestamp.valueOf(LocalDateTime.now().minusDays(40));
+        Timestamp recentTs = Timestamp.valueOf(LocalDateTime.now().minusDays(2));
+
+        // Expired terminal job_log -> delete
+        jdbcTemplate.update(
+                "INSERT INTO job_log(id, job_id, shard_index, shard_total, attempt, trigger_time, start_time_ms, end_time, status, version) "
+                        + "VALUES(3001, 1, 0, 1, 0, ?, ?, ?, ?, 1)",
+                now, now, oldTs, JobLogStatus.SUCCESS);
+        // Recent terminal job_log -> keep
+        jdbcTemplate.update(
+                "INSERT INTO job_log(id, job_id, shard_index, shard_total, attempt, trigger_time, start_time_ms, end_time, status, version) "
+                        + "VALUES(3002, 1, 0, 1, 0, ?, ?, ?, ?, 1)",
+                now, now, recentTs, JobLogStatus.SUCCESS);
+        // Old non-terminal job_log -> keep
+        jdbcTemplate.update(
+                "INSERT INTO job_log(id, job_id, shard_index, shard_total, attempt, trigger_time, start_time_ms, end_time, status, version) "
+                        + "VALUES(3003, 1, 0, 1, 0, ?, ?, ?, ?, 1)",
+                now, now, oldTs, JobLogStatus.RUNNING);
+
+        // Expired SENT outbox -> delete
+        jdbcTemplate.update(
+                "INSERT INTO job_outbox(log_id, exchange, routing_key, payload, status, retry_count, next_retry_time, create_time, update_time) "
+                        + "VALUES(3001, 'ex', 'rk', '{}', ?, 0, ?, ?, ?)",
+                OutboxStatus.SENT, now, oldTs, oldTs);
+        // Expired INIT outbox -> keep
+        jdbcTemplate.update(
+                "INSERT INTO job_outbox(log_id, exchange, routing_key, payload, status, retry_count, next_retry_time, create_time, update_time) "
+                        + "VALUES(3003, 'ex', 'rk', '{}', ?, 0, ?, ?, ?)",
+                OutboxStatus.INIT, now, oldTs, oldTs);
+
+        engineProperties.setLogRetentionDays(30);
+        engineProperties.setOutboxRetentionDays(7);
+        DataRetentionCleaner cleaner = new DataRetentionCleaner(jdbcTemplate, engineProperties);
+
+        DataRetentionCleaner.CleanupSummary summary = cleaner.cleanupOnce(now);
+        assertThat(summary.deletedLogs()).isEqualTo(1);
+        assertThat(summary.deletedOutbox()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM job_log", Long.class)).isEqualTo(2L);
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM job_outbox", Long.class)).isEqualTo(1L);
     }
 }

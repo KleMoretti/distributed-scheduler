@@ -9,6 +9,8 @@ public class UpdateJobBasicRequest {
     @NotBlank
     private String jobName;
 
+    private String appName;
+
     @NotBlank
     private String handlerName;
 
@@ -34,6 +36,14 @@ public class UpdateJobBasicRequest {
 
     public void setJobName(String jobName) {
         this.jobName = jobName;
+    }
+
+    public String getAppName() {
+        return appName;
+    }
+
+    public void setAppName(String appName) {
+        this.appName = appName;
     }
 
     public String getHandlerName() {

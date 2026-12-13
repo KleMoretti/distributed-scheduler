@@ -1,31 +1,50 @@
 server:
-  port: 8082
+  port: ${SERVER_PORT:8082}
+  shutdown: graceful
 
 spring:
   application:
     name: scheduler-worker
+  lifecycle:
+    timeout-per-shutdown-phase: 35s
   datasource:
-    url: jdbc:mysql://localhost:3306/distributed_scheduler?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
-    username: root
-    password: root
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:distributed_scheduler}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+    username: ${MYSQL_USERNAME:root}
+    password: ${MYSQL_PASSWORD:root}
     driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: ${DB_POOL_MAX:16}
+      minimum-idle: ${DB_POOL_MIN_IDLE:4}
   data:
     redis:
-      host: localhost
-      port: 6379
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
   rabbitmq:
-    host: localhost
-    port: 5672
-    username: guest
-    password: guest
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USERNAME:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
     publisher-confirm-type: correlated
+    publisher-returns: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when_authorized
 
 scheduler:
   rabbit:
-    exchange: scheduler.job.exchange
-    route-key: scheduler.job.route
-    queue: scheduler.job.queue
-    retry-exchange: scheduler.job.retry.exchange
+    exchange: ${SCHEDULER_RABBIT_EXCHANGE:scheduler.job.exchange}
+    route-key: ${SCHEDULER_RABBIT_ROUTE_KEY:scheduler.job.route}
+    queue: ${SCHEDULER_RABBIT_QUEUE:scheduler.job.queue}
+    retry-exchange: ${SCHEDULER_RABBIT_RETRY_EXCHANGE:scheduler.job.retry.exchange}
     retry-5s-queue: scheduler.job.retry.5s.queue
     retry-5s-route-key: scheduler.job.retry.5s
     retry-5s-delay-ms: 5000
@@ -36,20 +55,23 @@ scheduler:
     retry-60s-route-key: scheduler.job.retry.60s
     retry-60s-delay-ms: 60000
     confirm-timeout-ms: 5000
-    consumer-concurrency: 4
-    consumer-max-concurrency: 16
-    prefetch-count: 2
+    consumer-concurrency: ${WORKER_CONSUMER_CONCURRENCY:4}
+    consumer-max-concurrency: ${WORKER_CONSUMER_MAX_CONCURRENCY:16}
+    prefetch-count: ${WORKER_PREFETCH_COUNT:2}
   worker:
-    id: worker-1
-    address: 127.0.0.1:8082
+    app-name: ${SCHEDULER_WORKER_APP_NAME:default}
+    id: ${SCHEDULER_WORKER_ID:worker-1}
+    address: ${SCHEDULER_WORKER_ADDRESS:127.0.0.1:8082}
     heartbeat-ttl-ms: 30000
+    lease-renew-interval-ms: 10000
     graceful-shutdown-timeout-seconds: 30
-    exec-core-pool-size: 8
-    exec-max-pool-size: 32
-    exec-queue-capacity: 64
+    exec-core-pool-size: ${WORKER_EXEC_CORE_POOL_SIZE:8}
+    exec-max-pool-size: ${WORKER_EXEC_MAX_POOL_SIZE:32}
+    exec-queue-capacity: ${WORKER_EXEC_QUEUE_CAPACITY:64}
   callback:
-    host: 127.0.0.1
-    port: 19090
+    endpoints: ${SCHEDULER_CALLBACK_ENDPOINTS:}
+    host: ${SCHEDULER_CALLBACK_HOST:127.0.0.1}
+    port: ${SCHEDULER_CALLBACK_PORT:19090}
     low-water-mark-bytes: 8388608
     high-water-mark-bytes: 33554432
     buffer-capacity: 4096

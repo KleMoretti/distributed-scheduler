@@ -27,7 +27,7 @@ public class JobConsumer {
 
     @RabbitListener(
             id = "schedulerJobListener",
-            queues = "${scheduler.rabbit.queue:scheduler.job.queue}",
+            queues = "#{@workerJobQueueName}",
             containerFactory = "schedulerRabbitListenerContainerFactory")
     public void consume(String payload,
                         Channel channel,

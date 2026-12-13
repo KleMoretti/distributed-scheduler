@@ -1,7 +1,10 @@
 package com.example.scheduler.core.netty;
 
+import com.example.scheduler.common.constant.RedisKeys;
 import com.example.scheduler.common.dto.CallbackFrame;
 import com.example.scheduler.common.util.JacksonUtil;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
@@ -25,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Component;
 
@@ -43,6 +47,8 @@ public class NettyResultServer {
     private final String host;
     private final int configuredPort;
     private final SimpMessagingTemplate messagingTemplate;
+    private final StringRedisTemplate redisTemplate;
+    private final Counter receivedCounter;
     private final AtomicLong receivedFrames = new AtomicLong(0);
     private final AtomicLong heartbeatFrames = new AtomicLong(0);
 
@@ -53,12 +59,20 @@ public class NettyResultServer {
     private EventLoopGroup workerGroup;
     private ChannelFuture bindFuture;
 
+    public NettyResultServer(SimpMessagingTemplate messagingTemplate, String host, int configuredPort) {
+        this(messagingTemplate, null, null, host, configuredPort);
+    }
+
     @Autowired
     public NettyResultServer(
             SimpMessagingTemplate messagingTemplate,
+            @Autowired(required = false) StringRedisTemplate redisTemplate,
+            @Autowired(required = false) MeterRegistry meterRegistry,
             @Value("${scheduler.callback.host:0.0.0.0}") String host,
             @Value("${scheduler.callback.port:19090}") int configuredPort) {
         this.messagingTemplate = messagingTemplate;
+        this.redisTemplate = redisTemplate;
+        this.receivedCounter = meterRegistry == null ? null : meterRegistry.counter("scheduler.callback.frames.total");
         this.host = host;
         this.configuredPort = configuredPort;
     }
@@ -156,9 +170,24 @@ public class NettyResultServer {
             }
 
             receivedFrames.incrementAndGet();
+            if (receivedCounter != null) {
+                receivedCounter.increment();
+            }
             Consumer<CallbackFrame> listener = frameListener;
             if (listener != null) {
                 listener.accept(frame);
+            }
+            publishToWebSocketCluster(payload);
+        }
+
+        private void publishToWebSocketCluster(String payload) {
+            if (redisTemplate != null) {
+                try {
+                    redisTemplate.convertAndSend(RedisKeys.WS_BROADCAST_CHANNEL, payload);
+                    return;
+                } catch (Exception ex) {
+                    log.warn("Redis Pub/Sub broadcast failed, falling back to local WebSocket push", ex);
+                }
             }
             if (messagingTemplate != null) {
                 messagingTemplate.convertAndSend("/topic/job-result", payload);

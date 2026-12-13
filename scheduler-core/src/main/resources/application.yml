@@ -1,32 +1,54 @@
 server:
-  port: 8081
+  port: ${SERVER_PORT:8081}
+  shutdown: graceful
 
 spring:
   application:
     name: scheduler-core
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
   datasource:
-    url: jdbc:mysql://localhost:3306/distributed_scheduler?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
-    username: root
-    password: root
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:distributed_scheduler}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+    username: ${MYSQL_USERNAME:root}
+    password: ${MYSQL_PASSWORD:root}
     driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: ${DB_POOL_MAX:20}
+      minimum-idle: ${DB_POOL_MIN_IDLE:5}
+  flyway:
+    enabled: ${FLYWAY_ENABLED:true}
+    baseline-on-migrate: true
+    locations: classpath:db/migration
   data:
     redis:
-      host: localhost
-      port: 6379
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
   rabbitmq:
-    host: localhost
-    port: 5672
-    username: guest
-    password: guest
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USERNAME:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
     publisher-confirm-type: correlated
     publisher-returns: true
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when_authorized
+
 scheduler:
   rabbit:
-    exchange: scheduler.job.exchange
-    route-key: scheduler.job.route
-    queue: scheduler.job.queue
-    retry-exchange: scheduler.job.retry.exchange
+    exchange: ${SCHEDULER_RABBIT_EXCHANGE:scheduler.job.exchange}
+    route-key: ${SCHEDULER_RABBIT_ROUTE_KEY:scheduler.job.route}
+    queue: ${SCHEDULER_RABBIT_QUEUE:scheduler.job.queue}
+    retry-exchange: ${SCHEDULER_RABBIT_RETRY_EXCHANGE:scheduler.job.retry.exchange}
     retry-5s-queue: scheduler.job.retry.5s.queue
     retry-5s-route-key: scheduler.job.retry.5s
     retry-5s-delay-ms: 5000
@@ -37,19 +59,25 @@ scheduler:
     retry-60s-route-key: scheduler.job.retry.60s
     retry-60s-delay-ms: 60000
   engine:
-    enabled: true
+    enabled: ${SCHEDULER_ENGINE_ENABLED:true}
     pre-read-interval-ms: 1000
     pre-read-window-ms: 5000
     pre-read-batch-size: 500
     misfire-threshold-ms: 5000
     wheel-tick-ms: 100
     wheel-ticks-per-wheel: 60
-    outbox-relay-interval-ms: 5000
+    outbox-relay-interval-ms: 2000
     outbox-max-retry: 8
     outbox-batch-size: 200
     zombie-reap-interval-ms: 15000
     zombie-grace-period-ms: 30000
+    unbounded-lease-grace-ms: 45000
     waiting-orphan-grace-ms: 60000
+    retention-enabled: ${SCHEDULER_RETENTION_ENABLED:true}
+    retention-interval-ms: 3600000
+    log-retention-days: ${SCHEDULER_LOG_RETENTION_DAYS:30}
+    outbox-retention-days: ${SCHEDULER_OUTBOX_RETENTION_DAYS:7}
+    retention-batch-size: 1000
   callback:
-    host: 0.0.0.0
-    port: 19090
+    host: ${SCHEDULER_CALLBACK_HOST:0.0.0.0}
+    port: ${SCHEDULER_CALLBACK_PORT:19090}

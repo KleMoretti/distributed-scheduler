@@ -3,6 +3,7 @@ package com.example.scheduler.admin.service;
 import com.example.scheduler.admin.dto.PageResult;
 import com.example.scheduler.admin.entity.JobLog;
 import com.example.scheduler.common.constant.JobLogStatus;
+import com.example.scheduler.common.constant.SchedulerRouting;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -26,8 +27,18 @@ public class JobLogService {
                                    LocalDateTime endTime,
                                    int page,
                                    int size) {
+        return page(jobId, null, status, startTime, endTime, page, size);
+    }
+
+    public PageResult<JobLog> page(Long jobId,
+                                   String appName,
+                                   Integer status,
+                                   LocalDateTime startTime,
+                                   LocalDateTime endTime,
+                                   int page,
+                                   int size) {
         int safePage = Math.max(page, 1);
-        int safeSize = Math.max(size, 1);
+        int safeSize = Math.min(Math.max(size, 1), 200);
         int offset = (safePage - 1) * safeSize;
 
         StringBuilder whereSql = new StringBuilder(" WHERE 1=1 ");
@@ -36,6 +47,10 @@ public class JobLogService {
         if (jobId != null) {
             whereSql.append(" AND job_id = ? ");
             args.add(jobId);
+        }
+        if (appName != null && !appName.isBlank()) {
+            whereSql.append(" AND app_name = ? ");
+            args.add(SchedulerRouting.normalizeAppName(appName));
         }
         if (status != null) {
             whereSql.append(" AND status = ? ");
@@ -57,8 +72,8 @@ public class JobLogService {
         queryArgs.add(safeSize);
         queryArgs.add(offset);
 
-        String listSql = "SELECT id, job_id, worker, shard_index, shard_total, attempt, trigger_time, "
-                + "start_time, start_time_ms, end_time, status, version, message FROM job_log"
+        String listSql = "SELECT id, job_id, app_name, worker, shard_index, shard_total, attempt, trigger_time, "
+                + "start_time, start_time_ms, heartbeat_time_ms, end_time, status, version, message FROM job_log"
                 + whereSql
                 + " ORDER BY id DESC LIMIT ? OFFSET ?";
 
@@ -66,6 +81,7 @@ public class JobLogService {
             JobLog log = new JobLog();
             log.setId(rs.getLong("id"));
             log.setJobId(rs.getLong("job_id"));
+            log.setAppName(rs.getString("app_name"));
             log.setWorker(rs.getString("worker"));
             log.setShardIndex(rs.getInt("shard_index"));
             log.setShardTotal(rs.getInt("shard_total"));
@@ -75,6 +91,7 @@ public class JobLogService {
             Timestamp end = rs.getTimestamp("end_time");
             log.setStartTime(start == null ? null : start.toLocalDateTime());
             log.setStartTimeMs(rs.getLong("start_time_ms"));
+            log.setHeartbeatTimeMs(rs.getLong("heartbeat_time_ms"));
             log.setEndTime(end == null ? null : end.toLocalDateTime());
             int statusCode = rs.getInt("status");
             log.setStatus(statusCode);

@@ -13,6 +13,8 @@ public class JobInfo {
     @NotBlank
     private String jobName;
 
+    private String appName = "default";
+
     @NotBlank
     private String cron;
 
@@ -49,6 +51,14 @@ public class JobInfo {
 
     public void setJobName(String jobName) {
         this.jobName = jobName;
+    }
+
+    public String getAppName() {
+        return appName;
+    }
+
+    public void setAppName(String appName) {
+        this.appName = appName;
     }
 
     public String getCron() {

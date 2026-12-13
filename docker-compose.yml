@@ -4,15 +4,15 @@ services:
     container_name: scheduler-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: root
-      MYSQL_DATABASE: distributed_scheduler
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-distributed_scheduler}
       TZ: Asia/Shanghai
     ports:
       - "3306:3306"
     volumes:
       - ./sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-proot"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_PASSWORD:-root}"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -34,8 +34,8 @@ services:
     container_name: scheduler-rabbitmq
     restart: unless-stopped
     environment:
-      RABBITMQ_DEFAULT_USER: guest
-      RABBITMQ_DEFAULT_PASS: guest
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
     ports:
       - "5672:5672"
       - "15672:15672"
@@ -44,3 +44,118 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+
+  scheduler-core-1:
+    profiles: ["app"]
+    build:
+      context: .
+      args:
+        MODULE: scheduler-core
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8081
+      MYSQL_HOST: mysql
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-root}
+      REDIS_HOST: redis
+      RABBITMQ_HOST: rabbitmq
+      SCHEDULER_CALLBACK_PORT: 19090
+    ports:
+      - "8081:8081"
+      - "19090:19090"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  scheduler-core-2:
+    profiles: ["app"]
+    build:
+      context: .
+      args:
+        MODULE: scheduler-core
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8091
+      MYSQL_HOST: mysql
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-root}
+      REDIS_HOST: redis
+      RABBITMQ_HOST: rabbitmq
+      SCHEDULER_CALLBACK_PORT: 19091
+    ports:
+      - "8091:8091"
+      - "19091:19091"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8091/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  scheduler-worker-1:
+    profiles: ["app"]
+    build:
+      context: .
+      args:
+        MODULE: scheduler-worker
+    restart: unless-stopped
+    depends_on:
+      scheduler-core-1:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8082
+      MYSQL_HOST: mysql
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-root}
+      REDIS_HOST: redis
+      RABBITMQ_HOST: rabbitmq
+      SCHEDULER_WORKER_APP_NAME: default
+      SCHEDULER_WORKER_ID: worker-1
+      SCHEDULER_WORKER_ADDRESS: scheduler-worker-1:8082
+      SCHEDULER_CALLBACK_ENDPOINTS: scheduler-core-1:19090,scheduler-core-2:19091
+    ports:
+      - "8082:8082"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8082/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  scheduler-admin:
+    profiles: ["app"]
+    build:
+      context: .
+      args:
+        MODULE: scheduler-admin
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8080
+      MYSQL_HOST: mysql
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-root}
+      REDIS_HOST: redis
+      SCHEDULER_ADMIN_AUTH_ENABLED: ${SCHEDULER_ADMIN_AUTH_ENABLED:-true}
+      SCHEDULER_ADMIN_API_KEY: ${SCHEDULER_ADMIN_API_KEY:-change-me-in-production}
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10

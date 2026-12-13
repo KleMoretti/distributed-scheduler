@@ -2,6 +2,9 @@ package com.example.scheduler.worker.netty;
 
 import com.example.scheduler.common.dto.CallbackFrame;
 import com.example.scheduler.common.util.JacksonUtil;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -29,8 +32,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -44,8 +51,7 @@ public class NettyResultClient {
     public static final int MAX_FRAME_LENGTH = 65_536;
     private static final Logger log = LoggerFactory.getLogger(NettyResultClient.class);
 
-    private final String host;
-    private final int port;
+    private final List<InetSocketAddress> endpoints;
     private final String workerId;
     private final int lowWaterMarkBytes;
     private final int highWaterMarkBytes;
@@ -54,6 +60,8 @@ public class NettyResultClient {
 
     private final ArrayBlockingQueue<CallbackFrame> pendingQueue;
     private final AtomicReference<Channel> channelRef = new AtomicReference<>();
+    private final AtomicReference<InetSocketAddress> activeEndpointRef = new AtomicReference<>();
+    private final AtomicInteger endpointCursor = new AtomicInteger(0);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean connecting = new AtomicBoolean(false);
     private final AtomicInteger reconnectAttempt = new AtomicInteger(0);
@@ -63,18 +71,24 @@ public class NettyResultClient {
     private final AtomicLong droppedFinalCount = new AtomicLong(0);
     private final AtomicLong reconnectCount = new AtomicLong(0);
 
+    private final Counter droppedNonFinalCounter;
+    private final Counter droppedFinalCounter;
+
     private EventLoopGroup group;
     private Bootstrap bootstrap;
 
     @Autowired
     public NettyResultClient(
+            @Value("${scheduler.callback.endpoints:}") String endpointsSpec,
             @Value("${scheduler.callback.host:127.0.0.1}") String host,
             @Value("${scheduler.callback.port:19090}") int port,
             @Value("${scheduler.worker.id:worker-1}") String workerId,
             @Value("${scheduler.callback.low-water-mark-bytes:8388608}") int lowWaterMarkBytes,
             @Value("${scheduler.callback.high-water-mark-bytes:33554432}") int highWaterMarkBytes,
-            @Value("${scheduler.callback.buffer-capacity:4096}") int bufferCapacity) {
-        this(host, port, workerId, lowWaterMarkBytes, highWaterMarkBytes, bufferCapacity, 1_000L, 30_000L);
+            @Value("${scheduler.callback.buffer-capacity:4096}") int bufferCapacity,
+            @Autowired(required = false) MeterRegistry meterRegistry) {
+        this(parseEndpoints(endpointsSpec, host, port), workerId, lowWaterMarkBytes, highWaterMarkBytes,
+                bufferCapacity, 1_000L, 30_000L, meterRegistry);
     }
 
     public NettyResultClient(String host,
@@ -85,14 +99,74 @@ public class NettyResultClient {
                              int bufferCapacity,
                              long initialReconnectDelayMs,
                              long maxReconnectDelayMs) {
-        this.host = host;
-        this.port = port;
+        this(List.of(InetSocketAddress.createUnresolved(host, port)), workerId, lowWaterMarkBytes,
+                highWaterMarkBytes, bufferCapacity, initialReconnectDelayMs, maxReconnectDelayMs, null);
+    }
+
+    public NettyResultClient(List<InetSocketAddress> endpoints,
+                             String workerId,
+                             int lowWaterMarkBytes,
+                             int highWaterMarkBytes,
+                             int bufferCapacity,
+                             long initialReconnectDelayMs,
+                             long maxReconnectDelayMs) {
+        this(endpoints, workerId, lowWaterMarkBytes, highWaterMarkBytes, bufferCapacity,
+                initialReconnectDelayMs, maxReconnectDelayMs, null);
+    }
+
+    public NettyResultClient(List<InetSocketAddress> endpoints,
+                             String workerId,
+                             int lowWaterMarkBytes,
+                             int highWaterMarkBytes,
+                             int bufferCapacity,
+                             long initialReconnectDelayMs,
+                             long maxReconnectDelayMs,
+                             MeterRegistry meterRegistry) {
+        if (endpoints == null || endpoints.isEmpty()) {
+            throw new IllegalArgumentException("At least one callback endpoint must be configured");
+        }
+        this.endpoints = List.copyOf(endpoints);
         this.workerId = workerId;
         this.lowWaterMarkBytes = Math.max(1024, lowWaterMarkBytes);
         this.highWaterMarkBytes = Math.max(this.lowWaterMarkBytes * 2, highWaterMarkBytes);
         this.pendingQueue = new ArrayBlockingQueue<>(Math.max(16, bufferCapacity));
         this.initialReconnectDelayMs = Math.max(50L, initialReconnectDelayMs);
         this.maxReconnectDelayMs = Math.max(this.initialReconnectDelayMs, maxReconnectDelayMs);
+
+        if (meterRegistry != null) {
+            Gauge.builder("scheduler.netty.buffered", pendingQueue, ArrayBlockingQueue::size)
+                    .tag("worker", workerId)
+                    .register(meterRegistry);
+            this.droppedNonFinalCounter = meterRegistry.counter("scheduler.netty.dropped.non_final.total", "worker", workerId);
+            this.droppedFinalCounter = meterRegistry.counter("scheduler.netty.dropped.final.total", "worker", workerId);
+        } else {
+            this.droppedNonFinalCounter = null;
+            this.droppedFinalCounter = null;
+        }
+    }
+
+    public static List<InetSocketAddress> parseEndpoints(String endpointsSpec, String fallbackHost, int fallbackPort) {
+        if (endpointsSpec == null || endpointsSpec.isBlank()) {
+            return List.of(InetSocketAddress.createUnresolved(fallbackHost, fallbackPort));
+        }
+        List<InetSocketAddress> result = new ArrayList<>();
+        for (String raw : endpointsSpec.split(",")) {
+            String trimmed = raw.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            int colon = trimmed.lastIndexOf(':');
+            if (colon <= 0 || colon == trimmed.length() - 1) {
+                throw new IllegalArgumentException("Invalid callback endpoint (expected host:port): " + trimmed);
+            }
+            String h = trimmed.substring(0, colon).trim();
+            int p = Integer.parseInt(trimmed.substring(colon + 1).trim());
+            result.add(InetSocketAddress.createUnresolved(h, p));
+        }
+        if (result.isEmpty()) {
+            return List.of(InetSocketAddress.createUnresolved(fallbackHost, fallbackPort));
+        }
+        return Collections.unmodifiableList(result);
     }
 
     @PostConstruct
@@ -139,6 +213,14 @@ public class NettyResultClient {
         return ch != null && ch.isActive();
     }
 
+    public InetSocketAddress getActiveEndpoint() {
+        return activeEndpointRef.get();
+    }
+
+    public List<InetSocketAddress> getEndpoints() {
+        return endpoints;
+    }
+
     public void sendFrame(CallbackFrame frame) {
         if (frame == null || closed.get()) {
             return;
@@ -159,13 +241,14 @@ public class NettyResultClient {
         if (pendingQueue.offer(frame)) {
             return;
         }
-        // Bounded buffer full -> tiered degradation: drop non-FINAL frames first, preserve FINAL frames
         if (frame.getFrameType() != CallbackFrame.FrameType.FINAL) {
             droppedNonFinalCount.incrementAndGet();
+            if (droppedNonFinalCounter != null) {
+                droppedNonFinalCounter.increment();
+            }
             return;
         }
 
-        // Evict one queued non-FINAL frame to make room for FINAL frame
         synchronized (pendingQueue) {
             if (pendingQueue.offer(frame)) {
                 return;
@@ -176,6 +259,9 @@ public class NettyResultClient {
                 if (queued.getFrameType() != CallbackFrame.FrameType.FINAL) {
                     it.remove();
                     droppedNonFinalCount.incrementAndGet();
+                    if (droppedNonFinalCounter != null) {
+                        droppedNonFinalCounter.increment();
+                    }
                     if (pendingQueue.offer(frame)) {
                         return;
                     }
@@ -183,6 +269,9 @@ public class NettyResultClient {
             }
         }
         droppedFinalCount.incrementAndGet();
+        if (droppedFinalCounter != null) {
+            droppedFinalCounter.increment();
+        }
         log.warn("Callback buffer saturated with FINAL frames; dropping frame logId={} (DB job_log retains truth)",
                 frame.getLogId());
     }
@@ -211,6 +300,11 @@ public class NettyResultClient {
         }
     }
 
+    private InetSocketAddress nextEndpoint() {
+        int idx = Math.floorMod(endpointCursor.getAndIncrement(), endpoints.size());
+        return endpoints.get(idx);
+    }
+
     private void connectAsync() {
         if (closed.get() || bootstrap == null) {
             return;
@@ -223,7 +317,8 @@ public class NettyResultClient {
             return;
         }
 
-        bootstrap.connect(host, port).addListener((ChannelFuture future) -> {
+        InetSocketAddress target = nextEndpoint();
+        bootstrap.connect(target.getHostString(), target.getPort()).addListener((ChannelFuture future) -> {
             connecting.set(false);
             if (closed.get()) {
                 if (future.isSuccess()) {
@@ -234,13 +329,15 @@ public class NettyResultClient {
             if (future.isSuccess()) {
                 Channel ch = future.channel();
                 channelRef.set(ch);
+                activeEndpointRef.set(target);
                 int previousAttempts = reconnectAttempt.getAndSet(0);
                 if (previousAttempts > 0) {
                     reconnectCount.incrementAndGet();
                 }
-                log.info("Connected Netty callback channel to {}:{}", host, port);
+                log.info("Connected Netty callback channel to {}:{}", target.getHostString(), target.getPort());
                 ch.eventLoop().execute(() -> drainQueue(ch));
             } else {
+                log.debug("Failed connecting Netty callback channel to {}:{}", target.getHostString(), target.getPort());
                 scheduleReconnect();
             }
         });
@@ -251,9 +348,16 @@ public class NettyResultClient {
             return;
         }
         int attempt = reconnectAttempt.incrementAndGet();
-        long shift = Math.min(attempt - 1, 10);
-        long delayMs = Math.min(maxReconnectDelayMs, initialReconnectDelayMs * (1L << shift));
-        log.debug("Netty callback reconnect scheduled in {}ms (attempt={})", delayMs, attempt);
+        // When multiple endpoints exist, fail over rapidly on the first attempt before exponential backoff
+        long delayMs;
+        if (endpoints.size() > 1 && attempt == 1) {
+            delayMs = initialReconnectDelayMs;
+        } else {
+            long shift = Math.min(attempt - 1, 10);
+            delayMs = Math.min(maxReconnectDelayMs, initialReconnectDelayMs * (1L << shift));
+        }
+        log.debug("Netty callback reconnect scheduled in {}ms (attempt={}, endpoints={})",
+                delayMs, attempt, endpoints.size());
         group.schedule(this::connectAsync, delayMs, TimeUnit.MILLISECONDS);
     }
 
@@ -306,8 +410,10 @@ public class NettyResultClient {
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
             channelRef.compareAndSet(ctx.channel(), null);
+            InetSocketAddress prev = activeEndpointRef.getAndSet(null);
             if (!closed.get()) {
-                log.warn("Netty callback channel disconnected from {}:{}, scheduling reconnect", host, port);
+                log.warn("Netty callback channel disconnected from {}, scheduling failover reconnect",
+                        prev == null ? endpoints : prev.getHostString() + ":" + prev.getPort());
                 scheduleReconnect();
             }
         }

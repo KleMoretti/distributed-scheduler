@@ -3,8 +3,11 @@ package com.example.scheduler.common;
 import com.example.scheduler.common.constant.JobLogStatus;
 import com.example.scheduler.common.constant.MisfireStrategy;
 import com.example.scheduler.common.constant.RetryTier;
+import com.example.scheduler.common.constant.SchedulerRouting;
+import com.example.scheduler.common.dto.ApiResponse;
 import com.example.scheduler.common.dto.CallbackFrame;
 import com.example.scheduler.common.dto.JobMessage;
+import com.example.scheduler.common.dto.WorkerNodeInfo;
 import com.example.scheduler.common.util.CronUtils;
 import com.example.scheduler.common.util.JacksonUtil;
 import org.junit.jupiter.api.Test;
@@ -59,5 +62,36 @@ class CommonContractsTest {
         assertThat(restored.getTriggerTimeMillis()).isEqualTo(1_700_000_000_000L);
         assertThat(MisfireStrategy.fromString("ignore")).isEqualTo(MisfireStrategy.IGNORE);
         assertThat(MisfireStrategy.fromString(null)).isEqualTo(MisfireStrategy.FIRE_ONCE);
+    }
+
+    @Test
+    void schedulerRoutingAndWorkerMemberEncodingWorkDeterministically() {
+        assertThat(SchedulerRouting.normalizeAppName(null)).isEqualTo("default");
+        assertThat(SchedulerRouting.normalizeAppName(" order-svc ")).isEqualTo("order-svc");
+        assertThat(SchedulerRouting.jobRoutingKey("scheduler.job.route", "default")).isEqualTo("scheduler.job.route");
+        assertThat(SchedulerRouting.jobRoutingKey("scheduler.job.route", "order-svc")).isEqualTo("scheduler.job.route.order-svc");
+        assertThat(SchedulerRouting.jobQueueName("scheduler.job.queue", "order-svc")).isEqualTo("scheduler.job.queue.order-svc");
+        assertThat(SchedulerRouting.retryRoutingKey("scheduler.job.retry.5s", "order-svc")).isEqualTo("scheduler.job.retry.5s.order-svc");
+        assertThatThrownBy(() -> SchedulerRouting.normalizeAppName("bad/app name"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        String encoded = WorkerNodeInfo.encodeMember("order-svc", "worker-1", "10.0.0.1:8082");
+        assertThat(encoded).isEqualTo("order-svc|worker-1|10.0.0.1:8082");
+        WorkerNodeInfo decoded = WorkerNodeInfo.decodeMember(encoded, 200_000L, 100_000L);
+        assertThat(decoded.getAppName()).isEqualTo("order-svc");
+        assertThat(decoded.getWorkerId()).isEqualTo("worker-1");
+        assertThat(decoded.getAddress()).isEqualTo("10.0.0.1:8082");
+        assertThat(decoded.isAlive()).isTrue();
+
+        // Backward compatible with legacy format
+        WorkerNodeInfo legacy = WorkerNodeInfo.decodeMember("worker-9:10.0.0.9:8082", 50_000L, 100_000L);
+        assertThat(legacy.getAppName()).isEqualTo("default");
+        assertThat(legacy.getWorkerId()).isEqualTo("worker-9");
+        assertThat(legacy.getAddress()).isEqualTo("10.0.0.9:8082");
+        assertThat(legacy.isAlive()).isFalse();
+
+        ApiResponse<String> ok = ApiResponse.ok("done");
+        assertThat(ok.getCode()).isEqualTo(200);
+        assertThat(ok.getData()).isEqualTo("done");
     }
 }

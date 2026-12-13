@@ -4,6 +4,7 @@ public class JobMessage {
 
     private Long logId;
     private Long jobId;
+    private String appName = "default";
     private String handlerName;
     private String param;
     private Integer timeoutSeconds;
@@ -26,8 +27,24 @@ public class JobMessage {
                       Integer shardIndex,
                       Integer shardTotal,
                       Long triggerTimeMillis) {
+        this(logId, jobId, "default", handlerName, param, timeoutSeconds, maxRetry, attempt,
+                shardIndex, shardTotal, triggerTimeMillis);
+    }
+
+    public JobMessage(Long logId,
+                      Long jobId,
+                      String appName,
+                      String handlerName,
+                      String param,
+                      Integer timeoutSeconds,
+                      Integer maxRetry,
+                      Integer attempt,
+                      Integer shardIndex,
+                      Integer shardTotal,
+                      Long triggerTimeMillis) {
         this.logId = logId;
         this.jobId = jobId;
+        this.appName = (appName == null || appName.isBlank()) ? "default" : appName.trim();
         this.handlerName = handlerName;
         this.param = param;
         this.timeoutSeconds = timeoutSeconds;
@@ -52,6 +69,14 @@ public class JobMessage {
 
     public void setJobId(Long jobId) {
         this.jobId = jobId;
+    }
+
+    public String getAppName() {
+        return appName == null || appName.isBlank() ? "default" : appName;
+    }
+
+    public void setAppName(String appName) {
+        this.appName = (appName == null || appName.isBlank()) ? "default" : appName.trim();
     }
 
     public String getHandlerName() {

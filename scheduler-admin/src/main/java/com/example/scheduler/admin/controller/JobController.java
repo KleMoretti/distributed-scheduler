@@ -3,6 +3,7 @@ package com.example.scheduler.admin.controller;
 import com.example.scheduler.admin.dto.UpdateJobBasicRequest;
 import com.example.scheduler.admin.entity.JobInfo;
 import com.example.scheduler.admin.service.JobManageService;
+import com.example.scheduler.common.dto.ApiResponse;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -27,37 +28,37 @@ public class JobController {
     }
 
     @PostMapping
-    public Long create(@Valid @RequestBody JobInfo jobInfo) {
-        return jobManageService.create(jobInfo);
+    public ApiResponse<Long> create(@Valid @RequestBody JobInfo jobInfo) {
+        return ApiResponse.ok(jobManageService.create(jobInfo));
     }
 
     @GetMapping
-    public List<JobInfo> list() {
-        return jobManageService.list();
+    public ApiResponse<List<JobInfo>> list(@RequestParam(required = false) String appName) {
+        return ApiResponse.ok(jobManageService.list(appName));
     }
 
     @PutMapping("/{id}/status")
-    public int changeStatus(@PathVariable Long id, @RequestParam int status) {
-        return jobManageService.updateStatus(id, status);
+    public ApiResponse<Integer> changeStatus(@PathVariable Long id, @RequestParam int status) {
+        return ApiResponse.ok(jobManageService.updateStatus(id, status));
     }
 
     @PutMapping("/{id}/cron")
-    public int changeCron(@PathVariable Long id, @RequestParam String cron) {
-        return jobManageService.updateCron(id, cron);
+    public ApiResponse<Integer> changeCron(@PathVariable Long id, @RequestParam String cron) {
+        return ApiResponse.ok(jobManageService.updateCron(id, cron));
     }
 
     @PutMapping("/{id}/basic")
-    public int updateBasic(@PathVariable Long id, @Valid @RequestBody UpdateJobBasicRequest request) {
-        return jobManageService.updateBasicInfo(id, request);
+    public ApiResponse<Integer> updateBasic(@PathVariable Long id, @Valid @RequestBody UpdateJobBasicRequest request) {
+        return ApiResponse.ok(jobManageService.updateBasicInfo(id, request));
     }
 
     @PostMapping("/{id}/trigger")
-    public int triggerNow(@PathVariable Long id) {
-        return jobManageService.triggerNow(id);
+    public ApiResponse<Integer> triggerNow(@PathVariable Long id) {
+        return ApiResponse.ok(jobManageService.triggerNow(id));
     }
 
     @DeleteMapping("/{id}")
-    public int delete(@PathVariable Long id) {
-        return jobManageService.delete(id);
+    public ApiResponse<Integer> delete(@PathVariable Long id) {
+        return ApiResponse.ok(jobManageService.delete(id));
     }
 }

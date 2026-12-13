@@ -1,6 +1,7 @@
 package com.example.scheduler.worker.config;
 
 import com.example.scheduler.common.constant.RetryTier;
+import com.example.scheduler.common.constant.SchedulerRouting;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties(prefix = "scheduler.rabbit")
@@ -29,11 +30,16 @@ public class SchedulerRabbitProperties {
     private int prefetchCount = 2;
 
     public String retryRoutingKeyFor(RetryTier tier) {
-        return switch (tier) {
+        return retryRoutingKeyFor(tier, SchedulerRouting.DEFAULT_APP_NAME);
+    }
+
+    public String retryRoutingKeyFor(RetryTier tier, String appName) {
+        String base = switch (tier) {
             case TIER_1 -> retry5sRouteKey;
             case TIER_2 -> retry15sRouteKey;
             case TIER_3 -> retry60sRouteKey;
         };
+        return SchedulerRouting.retryRoutingKey(base, appName);
     }
 
     public long retryDelayMsFor(RetryTier tier) {

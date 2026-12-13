@@ -1,15 +1,20 @@
 package com.example.scheduler.core.engine;
 
 import com.example.scheduler.common.constant.MisfireStrategy;
+import com.example.scheduler.common.constant.SchedulerRouting;
 import com.example.scheduler.common.util.CronUtils;
 import com.example.scheduler.core.config.SchedulerEngineProperties;
 import com.example.scheduler.core.outbox.OutboxRecord;
 import com.example.scheduler.core.outbox.OutboxService;
 import com.example.scheduler.core.outbox.ScheduledTrigger;
 import com.example.scheduler.core.producer.JobProducer;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.netty.util.HashedWheelTimer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -46,6 +51,8 @@ public class TimeWheelScheduleEngine implements SmartLifecycle {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong totalDispatched = new AtomicLong(0);
+    private final Counter dispatchCounter;
+    private final DistributionSummary triggerLagSummary;
 
     private HashedWheelTimer timeWheel;
     private ScheduledExecutorService preReadExecutor;
@@ -55,11 +62,25 @@ public class TimeWheelScheduleEngine implements SmartLifecycle {
                                    OutboxService outboxService,
                                    JobProducer jobProducer,
                                    SchedulerEngineProperties properties) {
+        this(jdbcTemplate, transactionManager, outboxService, jobProducer, properties, null);
+    }
+
+    @Autowired
+    public TimeWheelScheduleEngine(JdbcTemplate jdbcTemplate,
+                                   PlatformTransactionManager transactionManager,
+                                   OutboxService outboxService,
+                                   JobProducer jobProducer,
+                                   SchedulerEngineProperties properties,
+                                   @Autowired(required = false) MeterRegistry meterRegistry) {
         this.jdbcTemplate = jdbcTemplate;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.outboxService = outboxService;
         this.jobProducer = jobProducer;
         this.properties = properties;
+        this.dispatchCounter = meterRegistry == null ? null : meterRegistry.counter("scheduler.dispatch.total");
+        this.triggerLagSummary = meterRegistry == null ? null : DistributionSummary.builder("scheduler.dispatch.trigger_lag_ms")
+                .baseUnit("milliseconds")
+                .register(meterRegistry);
     }
 
     @Override
@@ -124,7 +145,7 @@ public class TimeWheelScheduleEngine implements SmartLifecycle {
 
         List<OutboxRecord> committedOutbox = transactionTemplate.execute(status -> {
             List<DueJobRow> rows = jdbcTemplate.query(
-                    "SELECT id, cron, handler_name, param, retry_count, timeout, shard_total, "
+                    "SELECT id, app_name, cron, handler_name, param, retry_count, timeout, shard_total, "
                             + "next_trigger_time, misfire_strategy "
                             + "FROM job_info "
                             + "WHERE status = 1 AND next_trigger_time > 0 AND next_trigger_time <= ? "
@@ -132,6 +153,7 @@ public class TimeWheelScheduleEngine implements SmartLifecycle {
                             + "FOR UPDATE SKIP LOCKED",
                     (rs, rowNum) -> new DueJobRow(
                             rs.getLong("id"),
+                            rs.getString("app_name"),
                             rs.getString("cron"),
                             rs.getString("handler_name"),
                             rs.getString("param"),
@@ -191,24 +213,33 @@ public class TimeWheelScheduleEngine implements SmartLifecycle {
         for (OutboxRecord record : committedOutbox) {
             long delayMs = record.triggerTimeMillis() - dispatchNow;
             if (delayMs <= 0L) {
-                jobProducer.sendOutbox(record);
-                totalDispatched.incrementAndGet();
+                dispatchRecord(record);
             } else {
                 HashedWheelTimer wheel = this.timeWheel;
                 if (wheel != null) {
                     wheel.newTimeout(timeout -> {
                         if (!timeout.isCancelled()) {
-                            jobProducer.sendOutbox(record);
-                            totalDispatched.incrementAndGet();
+                            dispatchRecord(record);
                         }
                     }, delayMs, TimeUnit.MILLISECONDS);
                 } else {
-                    jobProducer.sendOutbox(record);
-                    totalDispatched.incrementAndGet();
+                    dispatchRecord(record);
                 }
             }
         }
         return committedOutbox;
+    }
+
+    private void dispatchRecord(OutboxRecord record) {
+        jobProducer.sendOutbox(record);
+        totalDispatched.incrementAndGet();
+        if (dispatchCounter != null) {
+            dispatchCounter.increment();
+        }
+        if (triggerLagSummary != null && record.triggerTimeMillis() > 0) {
+            long lagMs = Math.max(0L, System.currentTimeMillis() - record.triggerTimeMillis());
+            triggerLagSummary.record(lagMs);
+        }
     }
 
     public long getTotalDispatched() {
@@ -234,6 +265,7 @@ public class TimeWheelScheduleEngine implements SmartLifecycle {
     private ScheduledTrigger toTrigger(DueJobRow job, long scheduledMs) {
         return new ScheduledTrigger(
                 job.id(),
+                SchedulerRouting.normalizeAppName(job.appName()),
                 job.handlerName(),
                 job.param() == null ? "" : job.param(),
                 Math.max(0, job.timeout()),
@@ -263,6 +295,7 @@ public class TimeWheelScheduleEngine implements SmartLifecycle {
     }
 
     private record DueJobRow(long id,
+                             String appName,
                              String cron,
                              String handlerName,
                              String param,

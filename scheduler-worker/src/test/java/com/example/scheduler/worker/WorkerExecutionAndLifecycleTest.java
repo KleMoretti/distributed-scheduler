@@ -3,6 +3,7 @@ package com.example.scheduler.worker;
 import com.example.scheduler.api.JobContextHolder;
 import com.example.scheduler.api.JobHandler;
 import com.example.scheduler.common.constant.JobLogStatus;
+import com.example.scheduler.common.constant.OutboxStatus;
 import com.example.scheduler.common.constant.RedisKeys;
 import com.example.scheduler.common.constant.RetryTier;
 import com.example.scheduler.common.dto.CallbackFrame;
@@ -226,24 +227,74 @@ class WorkerExecutionAndLifecycleTest {
     }
 
     @Test
-    void retryPublishNackCompensatesLogToFailedInsteadOfOrphanWaiting() {
+    void retryPublishFailureKeepsLogWaitingAndOutboxInitForCoreRelayRecovery() {
         JobHandler failingHandler = param -> {
             throw new IllegalStateException("boom");
         };
         when(applicationContext.getBeansOfType(JobHandler.class)).thenReturn(Map.of("failJob", failingHandler));
         when(retryPublisher.publishRetry(any(), eq(RetryTier.TIER_1))).thenReturn(false);
+        when(retryPublisher.getRetryExchange()).thenReturn("scheduler.job.retry.exchange");
+        when(retryPublisher.retryRoutingKeyFor(eq(RetryTier.TIER_1), eq("order-svc")))
+                .thenReturn("scheduler.job.retry.5s.order-svc");
 
         JobExecutor executor = new JobExecutor(
                 applicationContext, jdbcTemplate, nettyResultClient, workerTaskExecutor, retryPublisher, "worker-1");
 
         long logId = insertWaitingLog(301L, 0, 1, 0);
-        JobMessage msg = new JobMessage(logId, 301L, "failJob", "", 5, 2, 0, 0, 1, System.currentTimeMillis());
+        JobMessage msg = new JobMessage(
+                logId, 301L, "order-svc", "failJob", "", 5, 2, 0, 0, 1, System.currentTimeMillis());
 
         JobExecutor.JobExecutionResult result = executor.execute(msg);
-        assertThat(result.status()).isEqualTo(JobLogStatus.FAILED);
+        assertThat(result.status()).isEqualTo(JobLogStatus.WAITING);
 
-        Integer dbStatus = jdbcTemplate.queryForObject("SELECT status FROM job_log WHERE id = ?", Integer.class, logId);
-        assertThat(dbStatus).isEqualTo(JobLogStatus.FAILED);
+        Map<String, Object> logRow = jdbcTemplate.queryForMap("SELECT status, attempt FROM job_log WHERE id = ?", logId);
+        assertThat(((Number) logRow.get("status")).intValue()).isEqualTo(JobLogStatus.WAITING);
+        assertThat(((Number) logRow.get("attempt")).intValue()).isEqualTo(1);
+
+        Map<String, Object> outboxRow = jdbcTemplate.queryForMap(
+                "SELECT status, exchange, routing_key FROM job_outbox WHERE log_id = ?", logId);
+        assertThat(((Number) outboxRow.get("status")).intValue()).isEqualTo(OutboxStatus.INIT);
+        assertThat(outboxRow.get("exchange")).isEqualTo("scheduler.job.retry.exchange");
+        assertThat(outboxRow.get("routing_key")).isEqualTo("scheduler.job.retry.5s.order-svc");
+    }
+
+    @Test
+    void inFlightLeaseRenewalUpdatesHeartbeatTimeMsForLongRunningJobs() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        JobHandler longHandler = param -> {
+            started.countDown();
+            release.await(5, TimeUnit.SECONDS);
+        };
+        when(applicationContext.getBeansOfType(JobHandler.class)).thenReturn(Map.of("longJob", longHandler));
+
+        JobExecutor executor = new JobExecutor(
+                applicationContext, jdbcTemplate, nettyResultClient, workerTaskExecutor, retryPublisher, "worker-1");
+
+        long logId = insertWaitingLog(302L, 0, 1, 0);
+        JobMessage msg = new JobMessage(logId, 302L, "longJob", "", 0, 0, 0, 0, 1, System.currentTimeMillis());
+
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            Future<JobExecutor.JobExecutionResult> execFuture = caller.submit(() -> executor.execute(msg));
+            assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+
+            long initialBeat = jdbcTemplate.queryForObject(
+                    "SELECT heartbeat_time_ms FROM job_log WHERE id = ?", Long.class, logId);
+            assertThat(initialBeat).isPositive();
+
+            long renewedAt = initialBeat + 25_000L;
+            assertThat(executor.renewInFlightLeases(renewedAt)).isEqualTo(1);
+
+            long updatedBeat = jdbcTemplate.queryForObject(
+                    "SELECT heartbeat_time_ms FROM job_log WHERE id = ?", Long.class, logId);
+            assertThat(updatedBeat).isEqualTo(renewedAt);
+
+            release.countDown();
+            assertThat(execFuture.get(3, TimeUnit.SECONDS).status()).isEqualTo(JobLogStatus.SUCCESS);
+        } finally {
+            caller.shutdownNow();
+        }
     }
 
     @Test
@@ -253,18 +304,18 @@ class WorkerExecutionAndLifecycleTest {
         ZSetOperations<String, String> zset = mock(ZSetOperations.class);
         when(redisTemplate.opsForZSet()).thenReturn(zset);
 
-        WorkerRegistry registry = new WorkerRegistry(redisTemplate, "worker-9", "10.0.0.9:8082", 30_000L);
+        WorkerRegistry registry = new WorkerRegistry(redisTemplate, "order-svc", "worker-9", "10.0.0.9:8082", 30_000L);
         registry.heartbeatAt(100_000L);
 
-        verify(zset).add(RedisKeys.WORKERS_ZSET, "worker-9:10.0.0.9:8082", 130_000.0);
+        verify(zset).add(RedisKeys.WORKERS_ZSET, "order-svc|worker-9|10.0.0.9:8082", 130_000.0);
         verify(zset).removeRangeByScore(RedisKeys.WORKERS_ZSET, 0, 100_000L);
 
         registry.deregister();
-        verify(zset).remove(RedisKeys.WORKERS_ZSET, "worker-9:10.0.0.9:8082");
+        verify(zset).remove(RedisKeys.WORKERS_ZSET, "order-svc|worker-9|10.0.0.9:8082");
 
         // Heartbeat after deregister is ignored
         registry.heartbeatAt(110_000L);
-        verify(zset, never()).add(RedisKeys.WORKERS_ZSET, "worker-9:10.0.0.9:8082", 140_000.0);
+        verify(zset, never()).add(RedisKeys.WORKERS_ZSET, "order-svc|worker-9|10.0.0.9:8082", 140_000.0);
     }
 
     @Test
@@ -307,7 +358,7 @@ class WorkerExecutionAndLifecycleTest {
 
             assertThat(completed.getCount()).isZero();
             verify(mqRegistry).stop();
-            verify(zset).remove(RedisKeys.WORKERS_ZSET, "worker-1:127.0.0.1:8082");
+            verify(zset).remove(RedisKeys.WORKERS_ZSET, "default|worker-1|127.0.0.1:8082");
             assertThat(execFuture.get(3, TimeUnit.SECONDS).status()).isEqualTo(JobLogStatus.SUCCESS);
         } finally {
             caller.shutdownNow();

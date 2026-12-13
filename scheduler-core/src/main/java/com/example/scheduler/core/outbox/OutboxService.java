@@ -2,6 +2,7 @@ package com.example.scheduler.core.outbox;
 
 import com.example.scheduler.common.constant.JobLogStatus;
 import com.example.scheduler.common.constant.OutboxStatus;
+import com.example.scheduler.common.constant.SchedulerRouting;
 import com.example.scheduler.common.dto.JobMessage;
 import com.example.scheduler.common.util.JacksonUtil;
 import com.example.scheduler.core.config.SchedulerRabbitProperties;
@@ -57,15 +58,17 @@ public class OutboxService {
 
         List<PendingOutbox> pending = new ArrayList<>(shards.size());
         String exchange = rabbitProperties.getExchange();
-        String routingKey = rabbitProperties.getRouteKey();
         Timestamp nowTs = Timestamp.valueOf(LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMs), ZoneId.systemDefault()));
 
         for (int i = 0; i < shards.size(); i++) {
             ShardSpec spec = shards.get(i);
             long logId = logIds.get(i);
+            String appName = SchedulerRouting.normalizeAppName(spec.trigger().appName());
+            String routingKey = SchedulerRouting.jobRoutingKey(rabbitProperties.getRouteKey(), appName);
             JobMessage msg = new JobMessage(
                     logId,
                     spec.trigger().jobId(),
+                    appName,
                     spec.trigger().handlerName(),
                     spec.trigger().param(),
                     spec.trigger().timeoutSeconds(),
@@ -128,7 +131,7 @@ public class OutboxService {
      */
     public OutboxRecord upsertOutboxForRecovery(JobMessage message, long nowMs) {
         String exchange = rabbitProperties.getExchange();
-        String routingKey = rabbitProperties.getRouteKey();
+        String routingKey = SchedulerRouting.jobRoutingKey(rabbitProperties.getRouteKey(), message.getAppName());
         String payload = JacksonUtil.toJson(message);
         Timestamp nowTs = Timestamp.valueOf(LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMs), ZoneId.systemDefault()));
         long nextRetryTime = nowMs + INITIAL_RELAY_GRACE_MS;
@@ -153,18 +156,19 @@ public class OutboxService {
 
     private List<Long> batchInsertJobLogs(List<ShardSpec> shards) {
         String sql = "INSERT INTO job_log("
-                + "job_id, shard_index, shard_total, attempt, trigger_time, start_time_ms, status, version"
-                + ") VALUES(?,?,?,0,?,0,?,0)";
+                + "job_id, app_name, shard_index, shard_total, attempt, trigger_time, start_time_ms, heartbeat_time_ms, status, version"
+                + ") VALUES(?,?,?,?,0,?,0,0,?,0)";
 
         return jdbcTemplate.execute((ConnectionCallback<List<Long>>) connection -> {
             List<Long> ids = new ArrayList<>(shards.size());
             try (PreparedStatement ps = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
                 for (ShardSpec spec : shards) {
                     ps.setLong(1, spec.trigger().jobId());
-                    ps.setInt(2, spec.shardIndex());
-                    ps.setInt(3, spec.shardTotal());
-                    ps.setLong(4, spec.trigger().scheduledTimeMillis());
-                    ps.setInt(5, JobLogStatus.WAITING);
+                    ps.setString(2, SchedulerRouting.normalizeAppName(spec.trigger().appName()));
+                    ps.setInt(3, spec.shardIndex());
+                    ps.setInt(4, spec.shardTotal());
+                    ps.setLong(5, spec.trigger().scheduledTimeMillis());
+                    ps.setInt(6, JobLogStatus.WAITING);
                     ps.addBatch();
                 }
                 ps.executeBatch();

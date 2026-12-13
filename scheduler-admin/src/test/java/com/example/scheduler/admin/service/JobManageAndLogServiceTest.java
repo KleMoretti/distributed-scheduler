@@ -93,6 +93,37 @@ class JobManageAndLogServiceTest {
     }
 
     @Test
+    void manualTriggerEnqueuesIndependentOutboxWithoutMutatingCronSchedule() {
+        JobInfo job = new JobInfo();
+        job.setJobName("report-gen");
+        job.setAppName("billing-svc");
+        job.setCron("0 0 2 * * *");
+        job.setHandlerName("reportJob");
+        job.setParam("date=2026-12-13");
+        job.setStatus(0); // Stopped job can still be manually triggered
+        job.setRetryCount(2);
+        job.setTimeout(60);
+        job.setShardTotal(3);
+
+        Long id = jobManageService.create(job);
+        assertThat(jobManageService.list("billing-svc")).hasSize(1);
+        assertThat(jobManageService.list("other-svc")).isEmpty();
+
+        int shardsEnqueued = jobManageService.triggerNow(id);
+        assertThat(shardsEnqueued).isEqualTo(3);
+
+        // next_trigger_time remains untouched (still 0 because job is stopped)
+        assertThat(jobManageService.list("billing-svc").get(0).getNextTriggerTime()).isEqualTo(0L);
+
+        Long logCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM job_log WHERE job_id = ? AND app_name = 'billing-svc'", Long.class, id);
+        Long outboxCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM job_outbox WHERE routing_key = 'scheduler.job.route.billing-svc'", Long.class);
+        assertThat(logCount).isEqualTo(3L);
+        assertThat(outboxCount).isEqualTo(3L);
+    }
+
+    @Test
     void jobLogServiceReturnsV2FieldsAndFiltersByStatus() {
         long nowMs = System.currentTimeMillis();
         Timestamp nowTs = Timestamp.valueOf(LocalDateTime.now());

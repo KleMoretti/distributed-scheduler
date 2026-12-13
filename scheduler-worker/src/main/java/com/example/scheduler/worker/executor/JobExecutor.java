@@ -4,24 +4,39 @@ import com.example.scheduler.api.JobContext;
 import com.example.scheduler.api.JobContextHolder;
 import com.example.scheduler.api.JobHandler;
 import com.example.scheduler.common.constant.JobLogStatus;
+import com.example.scheduler.common.constant.OutboxStatus;
 import com.example.scheduler.common.constant.RetryTier;
+import com.example.scheduler.common.constant.SchedulerRouting;
 import com.example.scheduler.common.dto.CallbackFrame;
 import com.example.scheduler.common.dto.JobMessage;
+import com.example.scheduler.common.util.JacksonUtil;
 import com.example.scheduler.worker.consumer.RetryPublisher;
 import com.example.scheduler.worker.netty.NettyResultClient;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationContext;
+import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -35,12 +50,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class JobExecutor {
 
     private static final Logger log = LoggerFactory.getLogger(JobExecutor.class);
+    private static final long RETRY_OUTBOX_RELAY_GRACE_MS = 5_000L;
 
     private final ApplicationContext applicationContext;
     private final JdbcTemplate jdbcTemplate;
+    private final TransactionTemplate transactionTemplate;
     private final NettyResultClient resultClient;
     private final ThreadPoolTaskExecutor workerTaskExecutor;
     private final RetryPublisher retryPublisher;
+    private final MeterRegistry meterRegistry;
     private final String workerId;
 
     private final ConcurrentHashMap<Long, ActiveTask> inFlightTasks = new ConcurrentHashMap<>();
@@ -49,15 +67,35 @@ public class JobExecutor {
     public JobExecutor(ApplicationContext applicationContext,
                        JdbcTemplate jdbcTemplate,
                        NettyResultClient resultClient,
+                       ThreadPoolTaskExecutor workerTaskExecutor,
+                       RetryPublisher retryPublisher,
+                       String workerId) {
+        this(applicationContext, jdbcTemplate, null, resultClient, workerTaskExecutor, retryPublisher, null, workerId);
+    }
+
+    @Autowired
+    public JobExecutor(ApplicationContext applicationContext,
+                       JdbcTemplate jdbcTemplate,
+                       @Autowired(required = false) PlatformTransactionManager transactionManager,
+                       NettyResultClient resultClient,
                        @Qualifier("workerTaskExecutor") ThreadPoolTaskExecutor workerTaskExecutor,
                        RetryPublisher retryPublisher,
+                       @Autowired(required = false) MeterRegistry meterRegistry,
                        @Value("${scheduler.worker.id:worker-1}") String workerId) {
         this.applicationContext = applicationContext;
         this.jdbcTemplate = jdbcTemplate;
+        this.transactionTemplate = transactionManager == null ? null : new TransactionTemplate(transactionManager);
         this.resultClient = resultClient;
         this.workerTaskExecutor = workerTaskExecutor;
         this.retryPublisher = retryPublisher;
+        this.meterRegistry = meterRegistry;
         this.workerId = workerId;
+
+        if (meterRegistry != null) {
+            Gauge.builder("scheduler.worker.inflight", inFlightTasks, Map::size)
+                    .tag("worker", workerId)
+                    .register(meterRegistry);
+        }
     }
 
     public void markDraining() {
@@ -70,6 +108,55 @@ public class JobExecutor {
 
     public int getInFlightCount() {
         return inFlightTasks.size();
+    }
+
+    /**
+     * Periodically renews execution lease heartbeat_time_ms for all in-flight tasks so
+     * ZombieJobReaper never false-kills long-running unbounded jobs (timeout = 0) while
+     * still detecting crashed workers quickly.
+     */
+    @Scheduled(fixedDelayString = "${scheduler.worker.lease-renew-interval-ms:10000}")
+    public void scheduledLeaseRenew() {
+        renewInFlightLeases(System.currentTimeMillis());
+    }
+
+    public int renewInFlightLeases(long nowMs) {
+        if (inFlightTasks.isEmpty()) {
+            return 0;
+        }
+        List<ActiveTask> snapshot = new ArrayList<>(inFlightTasks.values());
+        if (snapshot.isEmpty()) {
+            return 0;
+        }
+        try {
+            int[] results = jdbcTemplate.batchUpdate(
+                    "UPDATE job_log SET heartbeat_time_ms = ? WHERE id = ? AND status = ? AND attempt = ?",
+                    new BatchPreparedStatementSetter() {
+                        @Override
+                        public void setValues(PreparedStatement ps, int i) throws SQLException {
+                            ActiveTask task = snapshot.get(i);
+                            ps.setLong(1, nowMs);
+                            ps.setLong(2, task.message().getLogId());
+                            ps.setInt(3, JobLogStatus.RUNNING);
+                            ps.setInt(4, task.attempt());
+                        }
+
+                        @Override
+                        public int getBatchSize() {
+                            return snapshot.size();
+                        }
+                    });
+            int updated = 0;
+            for (int r : results) {
+                if (r > 0) {
+                    updated += r;
+                }
+            }
+            return updated;
+        } catch (Exception ex) {
+            log.warn("Failed renewing in-flight task leases (size={})", snapshot.size(), ex);
+            return 0;
+        }
     }
 
     public JobExecutionResult execute(JobMessage message) {
@@ -93,11 +180,13 @@ public class JobExecutor {
 
         // CAS claim guarded by both status = WAITING and attempt to prevent duplicate delivery & ABA races
         int claimed = jdbcTemplate.update(
-                "UPDATE job_log SET status = ?, worker = ?, start_time = ?, start_time_ms = ?, version = version + 1 "
+                "UPDATE job_log SET status = ?, worker = ?, start_time = ?, start_time_ms = ?, "
+                        + "heartbeat_time_ms = ?, version = version + 1 "
                         + "WHERE id = ? AND status = ? AND attempt = ?",
                 JobLogStatus.RUNNING,
                 workerId,
                 Timestamp.valueOf(startTime),
+                startMs,
                 startMs,
                 message.getLogId(),
                 JobLogStatus.WAITING,
@@ -116,7 +205,8 @@ public class JobExecutor {
         } catch (RejectedExecutionException ex) {
             // Release claim back to WAITING so another healthy worker can pick it up after NACK(requeue=true)
             jdbcTemplate.update(
-                    "UPDATE job_log SET status = ?, version = version + 1 WHERE id = ? AND status = ? AND attempt = ?",
+                    "UPDATE job_log SET status = ?, heartbeat_time_ms = 0, version = version + 1 "
+                            + "WHERE id = ? AND status = ? AND attempt = ?",
                     JobLogStatus.WAITING, message.getLogId(), JobLogStatus.RUNNING, attempt);
             throw ex;
         }
@@ -172,8 +262,22 @@ public class JobExecutor {
         }
 
         long endMs = System.currentTimeMillis();
+        recordExecutionMetrics(finalStatus, Math.max(0L, endMs - startMs));
         return finalizeExecution(message, startMs, endMs, attempt, maxRetry, shardIndex, shardTotal,
                 finalStatus, detail, abortedByShutdown);
+    }
+
+    private void recordExecutionMetrics(int finalStatus, long durationMs) {
+        if (meterRegistry == null) {
+            return;
+        }
+        String statusLabel = JobLogStatus.labelOf(finalStatus);
+        meterRegistry.counter("scheduler.worker.exec.total", "worker", workerId, "status", statusLabel).increment();
+        Timer.builder("scheduler.worker.exec.duration")
+                .tag("worker", workerId)
+                .tag("status", statusLabel)
+                .register(meterRegistry)
+                .record(durationMs, TimeUnit.MILLISECONDS);
     }
 
     private void invokeHandler(JobMessage message,
@@ -229,6 +333,7 @@ public class JobExecutor {
                                                  String detail,
                                                  boolean abortedByShutdown) {
         LocalDateTime endTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(endMs), ZoneId.systemDefault());
+        Timestamp endTs = Timestamp.valueOf(endTime);
         String formattedMessage = String.format("attempt=%d, shard=%d/%d, status=%s, detail=%s",
                 attempt, shardIndex + 1, shardTotal, JobLogStatus.labelOf(finalStatus), detail);
 
@@ -242,54 +347,75 @@ public class JobExecutor {
             RetryTier tier = RetryTier.forNextAttempt(nextAttempt);
             long retryDelayMs = retryPublisher.delayMsFor(tier);
             long nextTriggerMs = endMs + retryDelayMs;
+            String appName = SchedulerRouting.normalizeAppName(message.getAppName());
 
-            int updated = jdbcTemplate.update(
-                    "UPDATE job_log SET status = ?, attempt = ?, trigger_time = ?, end_time = ?, "
-                            + "message = ?, version = version + 1 "
-                            + "WHERE id = ? AND status = ? AND attempt = ?",
-                    JobLogStatus.WAITING,
-                    nextAttempt,
-                    nextTriggerMs,
-                    Timestamp.valueOf(endTime),
-                    formattedMessage + " -> scheduled retry #" + nextAttempt + " via " + tier.name(),
+            JobMessage retryMessage = new JobMessage(
                     message.getLogId(),
-                    JobLogStatus.RUNNING,
-                    attempt);
+                    message.getJobId(),
+                    appName,
+                    message.getHandlerName(),
+                    message.getParam(),
+                    message.getTimeoutSeconds(),
+                    maxRetry,
+                    nextAttempt,
+                    shardIndex,
+                    shardTotal,
+                    nextTriggerMs);
 
-            if (updated > 0) {
-                JobMessage retryMessage = new JobMessage(
-                        message.getLogId(),
-                        message.getJobId(),
-                        message.getHandlerName(),
-                        message.getParam(),
-                        message.getTimeoutSeconds(),
-                        maxRetry,
+            String retryExchange = retryPublisher.getRetryExchange();
+            if (retryExchange == null || retryExchange.isBlank()) {
+                retryExchange = "scheduler.job.retry.exchange";
+            }
+            String retryRoutingKey = retryPublisher.retryRoutingKeyFor(tier, appName);
+            if (retryRoutingKey == null || retryRoutingKey.isBlank()) {
+                retryRoutingKey = SchedulerRouting.retryRoutingKey(tier.getDefaultRoutingKey(), appName);
+            }
+            String retryPayload = JacksonUtil.toJson(retryMessage);
+            String retryExchangeFinal = retryExchange;
+            String retryRoutingKeyFinal = retryRoutingKey;
+
+            // Atomically move job_log back to WAITING (attempt+1) AND persist INIT outbox row in one transaction.
+            // Even if broker is temporarily unreachable or Worker crashes immediately after commit,
+            // Core's OutboxRelayService reliably delivers the retry message.
+            Boolean staged = executeInTransaction(() -> {
+                int updated = jdbcTemplate.update(
+                        "UPDATE job_log SET status = ?, attempt = ?, trigger_time = ?, heartbeat_time_ms = 0, "
+                                + "end_time = ?, message = ?, version = version + 1 "
+                                + "WHERE id = ? AND status = ? AND attempt = ?",
+                        JobLogStatus.WAITING,
                         nextAttempt,
-                        shardIndex,
-                        shardTotal,
-                        nextTriggerMs);
+                        nextTriggerMs,
+                        endTs,
+                        formattedMessage + " -> scheduled retry #" + nextAttempt + " via " + tier.name(),
+                        message.getLogId(),
+                        JobLogStatus.RUNNING,
+                        attempt);
+                if (updated == 0) {
+                    return false;
+                }
+                upsertRetryOutbox(message.getLogId(), retryExchangeFinal, retryRoutingKeyFinal,
+                        retryPayload, endMs + RETRY_OUTBOX_RELAY_GRACE_MS, endTs);
+                return true;
+            });
 
+            if (Boolean.TRUE.equals(staged)) {
                 boolean published = retryPublisher.publishRetry(retryMessage, tier);
                 if (published) {
+                    jdbcTemplate.update(
+                            "UPDATE job_outbox SET status = ?, update_time = ? WHERE log_id = ? AND status = ?",
+                            OutboxStatus.SENT, Timestamp.valueOf(LocalDateTime.now()),
+                            message.getLogId(), OutboxStatus.INIT);
                     log.warn("Job logId={} failed, published to {} (delay={}ms), attempt={}/{}",
                             message.getLogId(), tier.name(), retryDelayMs, nextAttempt, maxRetry);
-                    resultClient.sendFrame(CallbackFrame.progress(
-                            message.getLogId(), message.getJobId(), workerId, JobLogStatus.WAITING,
-                            nextAttempt, shardIndex, shardTotal, startMs,
-                            "Retry #" + nextAttempt + " enqueued (" + tier.name() + ")"));
-                    return new JobExecutionResult(JobLogStatus.WAITING, false, detail);
+                } else {
+                    log.warn("Job logId={} retry publish not ACKed; kept job_outbox INIT for OutboxRelayService recovery (attempt={}/{})",
+                            message.getLogId(), nextAttempt, maxRetry);
                 }
-
-                // Compensate immediately if broker confirm failed so log never stalls in WAITING
-                jdbcTemplate.update(
-                        "UPDATE job_log SET status = ?, end_time = ?, message = ?, version = version + 1 "
-                                + "WHERE id = ? AND status = ? AND attempt = ?",
-                        finalStatus,
-                        Timestamp.valueOf(endTime),
-                        formattedMessage + " | retry publish failed",
-                        message.getLogId(),
-                        JobLogStatus.WAITING,
-                        nextAttempt);
+                resultClient.sendFrame(CallbackFrame.progress(
+                        message.getLogId(), message.getJobId(), workerId, JobLogStatus.WAITING,
+                        nextAttempt, shardIndex, shardTotal, startMs,
+                        "Retry #" + nextAttempt + " staged (" + tier.name() + ")"));
+                return new JobExecutionResult(JobLogStatus.WAITING, false, detail);
             }
         }
 
@@ -297,7 +423,7 @@ public class JobExecutor {
                 "UPDATE job_log SET status = ?, end_time = ?, message = ?, version = version + 1 "
                         + "WHERE id = ? AND status = ?",
                 finalStatus,
-                Timestamp.valueOf(endTime),
+                endTs,
                 formattedMessage,
                 message.getLogId(),
                 JobLogStatus.RUNNING);
@@ -317,6 +443,31 @@ public class JobExecutor {
         }
 
         return new JobExecutionResult(finalStatus, false, detail);
+    }
+
+    private void upsertRetryOutbox(long logId,
+                                   String exchange,
+                                   String routingKey,
+                                   String payload,
+                                   long nextRetryTimeMs,
+                                   Timestamp nowTs) {
+        int updated = jdbcTemplate.update(
+                "UPDATE job_outbox SET exchange = ?, routing_key = ?, payload = ?, status = ?, "
+                        + "retry_count = 0, next_retry_time = ?, update_time = ? WHERE log_id = ?",
+                exchange, routingKey, payload, OutboxStatus.INIT, nextRetryTimeMs, nowTs, logId);
+        if (updated == 0) {
+            jdbcTemplate.update(
+                    "INSERT INTO job_outbox(log_id, exchange, routing_key, payload, status, retry_count, "
+                            + "next_retry_time, create_time, update_time) VALUES(?,?,?,?,?,0,?,?,?)",
+                    logId, exchange, routingKey, payload, OutboxStatus.INIT, nextRetryTimeMs, nowTs, nowTs);
+        }
+    }
+
+    private <T> T executeInTransaction(java.util.function.Supplier<T> action) {
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute(status -> action.get());
+        }
+        return action.get();
     }
 
     public int abortInFlightTasks(String reason) {

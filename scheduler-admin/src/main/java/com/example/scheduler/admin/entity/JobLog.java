@@ -6,6 +6,7 @@ public class JobLog {
 
     private Long id;
     private Long jobId;
+    private String appName;
     private String worker;
     private Integer shardIndex;
     private Integer shardTotal;
@@ -13,6 +14,7 @@ public class JobLog {
     private Long triggerTime;
     private LocalDateTime startTime;
     private Long startTimeMs;
+    private Long heartbeatTimeMs;
     private LocalDateTime endTime;
     private Integer status;
     private String statusLabel;
@@ -33,6 +35,14 @@ public class JobLog {
 
     public void setJobId(Long jobId) {
         this.jobId = jobId;
+    }
+
+    public String getAppName() {
+        return appName;
+    }
+
+    public void setAppName(String appName) {
+        this.appName = appName;
     }
 
     public String getWorker() {
@@ -89,6 +99,14 @@ public class JobLog {
 
     public void setStartTimeMs(Long startTimeMs) {
         this.startTimeMs = startTimeMs;
+    }
+
+    public Long getHeartbeatTimeMs() {
+        return heartbeatTimeMs;
+    }
+
+    public void setHeartbeatTimeMs(Long heartbeatTimeMs) {
+        this.heartbeatTimeMs = heartbeatTimeMs;
     }
 
     public LocalDateTime getEndTime() {

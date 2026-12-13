@@ -12,12 +12,18 @@ public class SchedulerEngineProperties {
     private long misfireThresholdMs = 5_000L;
     private long wheelTickMs = 100L;
     private int wheelTicksPerWheel = 60;
-    private long outboxRelayIntervalMs = 5_000L;
+    private long outboxRelayIntervalMs = 2_000L;
     private int outboxMaxRetry = 8;
     private int outboxBatchSize = 200;
     private long zombieReapIntervalMs = 15_000L;
     private long zombieGracePeriodMs = 30_000L;
+    private long unboundedLeaseGraceMs = 45_000L;
     private long waitingOrphanGraceMs = 60_000L;
+    private boolean retentionEnabled = true;
+    private long retentionIntervalMs = 3_600_000L;
+    private int logRetentionDays = 30;
+    private int outboxRetentionDays = 7;
+    private int retentionBatchSize = 1_000;
 
     public boolean isEnabled() {
         return enabled;
@@ -121,5 +127,53 @@ public class SchedulerEngineProperties {
 
     public void setWaitingOrphanGraceMs(long waitingOrphanGraceMs) {
         this.waitingOrphanGraceMs = waitingOrphanGraceMs;
+    }
+
+    public long getUnboundedLeaseGraceMs() {
+        return unboundedLeaseGraceMs;
+    }
+
+    public void setUnboundedLeaseGraceMs(long unboundedLeaseGraceMs) {
+        this.unboundedLeaseGraceMs = unboundedLeaseGraceMs;
+    }
+
+    public boolean isRetentionEnabled() {
+        return retentionEnabled;
+    }
+
+    public void setRetentionEnabled(boolean retentionEnabled) {
+        this.retentionEnabled = retentionEnabled;
+    }
+
+    public long getRetentionIntervalMs() {
+        return retentionIntervalMs;
+    }
+
+    public void setRetentionIntervalMs(long retentionIntervalMs) {
+        this.retentionIntervalMs = retentionIntervalMs;
+    }
+
+    public int getLogRetentionDays() {
+        return logRetentionDays;
+    }
+
+    public void setLogRetentionDays(int logRetentionDays) {
+        this.logRetentionDays = logRetentionDays;
+    }
+
+    public int getOutboxRetentionDays() {
+        return outboxRetentionDays;
+    }
+
+    public void setOutboxRetentionDays(int outboxRetentionDays) {
+        this.outboxRetentionDays = outboxRetentionDays;
+    }
+
+    public int getRetentionBatchSize() {
+        return retentionBatchSize;
+    }
+
+    public void setRetentionBatchSize(int retentionBatchSize) {
+        this.retentionBatchSize = retentionBatchSize;
     }
 }
