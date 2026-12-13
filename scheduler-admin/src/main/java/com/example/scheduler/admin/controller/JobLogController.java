@@ -23,12 +23,12 @@ public class JobLogController {
 
     @GetMapping
     public PageResult<JobLog> page(
-        @RequestParam(required = false) Long jobId,
-        @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime startTime,
-        @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime endTime,
-        @RequestParam(defaultValue = "1") int page,
-        @RequestParam(defaultValue = "20") int size
-    ) {
-        return jobLogService.page(jobId, startTime, endTime, page, size);
+            @RequestParam(required = false) Long jobId,
+            @RequestParam(required = false) Integer status,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime startTime,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime endTime,
+            @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "20") int size) {
+        return jobLogService.page(jobId, status, startTime, endTime, page, size);
     }
 }

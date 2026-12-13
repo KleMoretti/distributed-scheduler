@@ -26,6 +26,8 @@ public class UpdateJobBasicRequest {
     @Min(1)
     private Integer shardTotal;
 
+    private String misfireStrategy;
+
     public String getJobName() {
         return jobName;
     }
@@ -72,5 +74,13 @@ public class UpdateJobBasicRequest {
 
     public void setShardTotal(Integer shardTotal) {
         this.shardTotal = shardTotal;
+    }
+
+    public String getMisfireStrategy() {
+        return misfireStrategy;
+    }
+
+    public void setMisfireStrategy(String misfireStrategy) {
+        this.misfireStrategy = misfireStrategy;
     }
 }

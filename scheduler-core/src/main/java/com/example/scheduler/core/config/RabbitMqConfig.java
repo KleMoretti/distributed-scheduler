@@ -27,8 +27,27 @@ public class RabbitMqConfig {
     }
 
     @Bean
-    public Queue schedulerRetryQueue(SchedulerRabbitProperties properties) {
-        return QueueBuilder.durable(properties.getRetryQueue())
+    public Queue schedulerRetry5sQueue(SchedulerRabbitProperties properties) {
+        return QueueBuilder.durable(properties.getRetry5sQueue())
+                .withArgument("x-message-ttl", properties.getRetry5sDelayMs())
+                .withArgument("x-dead-letter-exchange", properties.getExchange())
+                .withArgument("x-dead-letter-routing-key", properties.getRouteKey())
+                .build();
+    }
+
+    @Bean
+    public Queue schedulerRetry15sQueue(SchedulerRabbitProperties properties) {
+        return QueueBuilder.durable(properties.getRetry15sQueue())
+                .withArgument("x-message-ttl", properties.getRetry15sDelayMs())
+                .withArgument("x-dead-letter-exchange", properties.getExchange())
+                .withArgument("x-dead-letter-routing-key", properties.getRouteKey())
+                .build();
+    }
+
+    @Bean
+    public Queue schedulerRetry60sQueue(SchedulerRabbitProperties properties) {
+        return QueueBuilder.durable(properties.getRetry60sQueue())
+                .withArgument("x-message-ttl", properties.getRetry60sDelayMs())
                 .withArgument("x-dead-letter-exchange", properties.getExchange())
                 .withArgument("x-dead-letter-routing-key", properties.getRouteKey())
                 .build();
@@ -36,15 +55,35 @@ public class RabbitMqConfig {
 
     @Bean
     public Binding schedulerJobBinding(Queue schedulerJobQueue,
-            DirectExchange schedulerJobExchange,
-            SchedulerRabbitProperties properties) {
+                                       DirectExchange schedulerJobExchange,
+                                       SchedulerRabbitProperties properties) {
         return BindingBuilder.bind(schedulerJobQueue).to(schedulerJobExchange).with(properties.getRouteKey());
     }
 
     @Bean
-    public Binding schedulerRetryBinding(Queue schedulerRetryQueue,
-            DirectExchange schedulerRetryExchange,
-            SchedulerRabbitProperties properties) {
-        return BindingBuilder.bind(schedulerRetryQueue).to(schedulerRetryExchange).with(properties.getRetryRouteKey());
+    public Binding schedulerRetry5sBinding(Queue schedulerRetry5sQueue,
+                                           DirectExchange schedulerRetryExchange,
+                                           SchedulerRabbitProperties properties) {
+        return BindingBuilder.bind(schedulerRetry5sQueue)
+                .to(schedulerRetryExchange)
+                .with(properties.getRetry5sRouteKey());
+    }
+
+    @Bean
+    public Binding schedulerRetry15sBinding(Queue schedulerRetry15sQueue,
+                                            DirectExchange schedulerRetryExchange,
+                                            SchedulerRabbitProperties properties) {
+        return BindingBuilder.bind(schedulerRetry15sQueue)
+                .to(schedulerRetryExchange)
+                .with(properties.getRetry15sRouteKey());
+    }
+
+    @Bean
+    public Binding schedulerRetry60sBinding(Queue schedulerRetry60sQueue,
+                                            DirectExchange schedulerRetryExchange,
+                                            SchedulerRabbitProperties properties) {
+        return BindingBuilder.bind(schedulerRetry60sQueue)
+                .to(schedulerRetryExchange)
+                .with(properties.getRetry60sRouteKey());
     }
 }

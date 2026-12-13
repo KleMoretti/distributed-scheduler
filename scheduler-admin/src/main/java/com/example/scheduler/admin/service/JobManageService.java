@@ -2,65 +2,78 @@ package com.example.scheduler.admin.service;
 
 import com.example.scheduler.admin.dto.UpdateJobBasicRequest;
 import com.example.scheduler.admin.entity.JobInfo;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import com.example.scheduler.common.constant.MisfireStrategy;
+import com.example.scheduler.common.util.CronUtils;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.support.CronExpression;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
+import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 @Service
 public class JobManageService {
 
-    private static final Logger log = LoggerFactory.getLogger(JobManageService.class);
-
     private final JdbcTemplate jdbcTemplate;
-    private final RestTemplate restTemplate;
 
-    @Value("${scheduler.core.base-url:http://localhost:8081}")
-    private String schedulerCoreBaseUrl;
-
-    public JobManageService(JdbcTemplate jdbcTemplate, RestTemplate restTemplate) {
+    public JobManageService(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
-        this.restTemplate = restTemplate;
     }
 
+    @Transactional
     public Long create(JobInfo jobInfo) {
-        validateCron(jobInfo.getCron());
+        CronUtils.validate(jobInfo.getCron());
         int shardTotal = jobInfo.getShardTotal() == null || jobInfo.getShardTotal() < 1 ? 1 : jobInfo.getShardTotal();
+        int status = jobInfo.getStatus() == null ? 0 : jobInfo.getStatus();
+        int retryCount = jobInfo.getRetryCount() == null ? 0 : Math.max(0, jobInfo.getRetryCount());
+        int timeout = jobInfo.getTimeout() == null ? 0 : Math.max(0, jobInfo.getTimeout());
+        String param = jobInfo.getParam() == null ? "" : jobInfo.getParam();
+        String misfireStrategy = MisfireStrategy.fromString(jobInfo.getMisfireStrategy()).name();
 
-        LocalDateTime now = LocalDateTime.now();
-        jdbcTemplate.update(
-                "INSERT INTO job_info(job_name, cron, handler_name, param, status, retry_count, timeout, shard_total, create_time, update_time) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                jobInfo.getJobName(),
-                jobInfo.getCron(),
-                jobInfo.getHandlerName(),
-                jobInfo.getParam(),
-                jobInfo.getStatus(),
-                jobInfo.getRetryCount() == null ? 0 : jobInfo.getRetryCount(),
-                jobInfo.getTimeout() == null ? 0 : jobInfo.getTimeout(),
-                shardTotal,
-                Timestamp.valueOf(now),
-                Timestamp.valueOf(now));
-        Long id = jdbcTemplate.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
-        Long createdId = id == null ? -1L : id;
+        long nowMs = System.currentTimeMillis();
+        long nextTriggerTime = status == 1 ? CronUtils.nextTriggerTimeMillis(jobInfo.getCron(), nowMs) : 0L;
+        Timestamp nowTs = Timestamp.valueOf(LocalDateTime.now());
 
-        if (createdId > 0 && jobInfo.getStatus() != null && jobInfo.getStatus() == 1) {
-            syncSchedule(createdId, jobInfo.getCron());
+        String sql = "INSERT INTO job_info("
+                + "job_name, cron, handler_name, param, status, retry_count, timeout, shard_total, "
+                + "next_trigger_time, misfire_strategy, create_time, update_time"
+                + ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)";
+
+        KeyHolder keyHolder = new GeneratedKeyHolder();
+        jdbcTemplate.update(connection -> {
+            PreparedStatement ps = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
+            ps.setString(1, jobInfo.getJobName());
+            ps.setString(2, jobInfo.getCron().trim());
+            ps.setString(3, jobInfo.getHandlerName());
+            ps.setString(4, param);
+            ps.setInt(5, status);
+            ps.setInt(6, retryCount);
+            ps.setInt(7, timeout);
+            ps.setInt(8, shardTotal);
+            ps.setLong(9, nextTriggerTime);
+            ps.setString(10, misfireStrategy);
+            ps.setTimestamp(11, nowTs);
+            ps.setTimestamp(12, nowTs);
+            return ps;
+        }, keyHolder);
+
+        Number generatedKey = keyHolder.getKey();
+        if (generatedKey == null) {
+            throw new IllegalStateException("Failed to obtain generated key for job_info");
         }
-        return createdId;
+        return generatedKey.longValue();
     }
 
     public List<JobInfo> list() {
         return jdbcTemplate.query(
-                "SELECT id, job_name, cron, handler_name, param, status, retry_count, timeout, shard_total, create_time, update_time FROM job_info ORDER BY id DESC",
+                "SELECT id, job_name, cron, handler_name, param, status, retry_count, timeout, shard_total, "
+                        + "next_trigger_time, misfire_strategy, create_time, update_time "
+                        + "FROM job_info ORDER BY id DESC",
                 (rs, rowNum) -> {
                     JobInfo jobInfo = new JobInfo();
                     jobInfo.setId(rs.getLong("id"));
@@ -72,6 +85,8 @@ public class JobManageService {
                     jobInfo.setRetryCount(rs.getInt("retry_count"));
                     jobInfo.setTimeout(rs.getInt("timeout"));
                     jobInfo.setShardTotal(rs.getInt("shard_total"));
+                    jobInfo.setNextTriggerTime(rs.getLong("next_trigger_time"));
+                    jobInfo.setMisfireStrategy(rs.getString("misfire_strategy"));
                     Timestamp createTime = rs.getTimestamp("create_time");
                     Timestamp updateTime = rs.getTimestamp("update_time");
                     jobInfo.setCreateTime(createTime == null ? null : createTime.toLocalDateTime());
@@ -80,117 +95,74 @@ public class JobManageService {
                 });
     }
 
+    @Transactional
     public int updateStatus(Long id, int status) {
-        int affected = jdbcTemplate.update(
-                "UPDATE job_info SET status = ?, update_time = ? WHERE id = ?",
-                status,
-                Timestamp.valueOf(LocalDateTime.now()),
-                id);
-
-        if (affected > 0) {
-            if (status == 1) {
-                String cron = jdbcTemplate.queryForObject("SELECT cron FROM job_info WHERE id = ?", String.class, id);
-                syncSchedule(id, cron);
-                resumeSchedule(id);
-            } else {
-                pauseSchedule(id);
-            }
+        if (status != 0 && status != 1) {
+            throw new IllegalArgumentException("status must be 0 (stopped) or 1 (running)");
         }
-        return affected;
+        Timestamp nowTs = Timestamp.valueOf(LocalDateTime.now());
+        if (status == 0) {
+            return jdbcTemplate.update(
+                    "UPDATE job_info SET status = 0, next_trigger_time = 0, update_time = ? WHERE id = ?",
+                    nowTs, id);
+        }
+
+        List<String> crons = jdbcTemplate.queryForList(
+                "SELECT cron FROM job_info WHERE id = ?", String.class, id);
+        if (crons.isEmpty()) {
+            return 0;
+        }
+        long nextTriggerTime = CronUtils.nextTriggerTimeMillis(crons.get(0), System.currentTimeMillis());
+        return jdbcTemplate.update(
+                "UPDATE job_info SET status = 1, next_trigger_time = ?, update_time = ? WHERE id = ?",
+                nextTriggerTime, nowTs, id);
     }
 
+    @Transactional
     public int updateCron(Long id, String cron) {
-        validateCron(cron);
-
-        int affected = jdbcTemplate.update(
-                "UPDATE job_info SET cron = ?, update_time = ? WHERE id = ?",
-                cron,
-                Timestamp.valueOf(LocalDateTime.now()),
-                id);
-
-        if (affected > 0) {
-            Integer status = jdbcTemplate.queryForObject("SELECT status FROM job_info WHERE id = ?", Integer.class, id);
-            if (status != null && status == 1) {
-                syncSchedule(id, cron);
-            }
+        CronUtils.validate(cron);
+        List<Integer> statuses = jdbcTemplate.queryForList(
+                "SELECT status FROM job_info WHERE id = ?", Integer.class, id);
+        if (statuses.isEmpty()) {
+            return 0;
         }
-        return affected;
+        int currentStatus = statuses.get(0) == null ? 0 : statuses.get(0);
+        long nextTriggerTime = currentStatus == 1
+                ? CronUtils.nextTriggerTimeMillis(cron, System.currentTimeMillis())
+                : 0L;
+        return jdbcTemplate.update(
+                "UPDATE job_info SET cron = ?, next_trigger_time = ?, update_time = ? WHERE id = ?",
+                cron.trim(), nextTriggerTime, Timestamp.valueOf(LocalDateTime.now()), id);
     }
 
+    @Transactional
     public int updateBasicInfo(Long id, UpdateJobBasicRequest request) {
-        int affected = jdbcTemplate.update(
-                "UPDATE job_info SET job_name = ?, handler_name = ?, param = ?, retry_count = ?, timeout = ?, shard_total = ?, update_time = ? WHERE id = ?",
+        String misfireStrategy = MisfireStrategy.fromString(request.getMisfireStrategy()).name();
+        return jdbcTemplate.update(
+                "UPDATE job_info SET job_name = ?, handler_name = ?, param = ?, retry_count = ?, timeout = ?, "
+                        + "shard_total = ?, misfire_strategy = ?, update_time = ? WHERE id = ?",
                 request.getJobName(),
                 request.getHandlerName(),
-                request.getParam(),
+                request.getParam() == null ? "" : request.getParam(),
                 request.getRetryCount(),
                 request.getTimeout(),
                 request.getShardTotal(),
+                misfireStrategy,
                 Timestamp.valueOf(LocalDateTime.now()),
                 id);
-
-        if (affected > 0) {
-            Integer status = jdbcTemplate.queryForObject("SELECT status FROM job_info WHERE id = ?", Integer.class, id);
-            if (status != null && status == 1) {
-                String cron = jdbcTemplate.queryForObject("SELECT cron FROM job_info WHERE id = ?", String.class, id);
-                syncSchedule(id, cron);
-            }
-        }
-        return affected;
     }
 
+    @Transactional
+    public int triggerNow(Long id) {
+        return jdbcTemplate.update(
+                "UPDATE job_info SET next_trigger_time = ?, update_time = ? WHERE id = ? AND status = 1",
+                System.currentTimeMillis(),
+                Timestamp.valueOf(LocalDateTime.now()),
+                id);
+    }
+
+    @Transactional
     public int delete(Long id) {
-        int affected = jdbcTemplate.update("DELETE FROM job_info WHERE id = ?", id);
-        if (affected > 0) {
-            deleteSchedule(id);
-        }
-        return affected;
-    }
-
-    private void syncSchedule(Long jobId, String cron) {
-        Map<String, Object> body = new HashMap<>();
-        body.put("jobId", jobId);
-        body.put("cron", cron);
-        try {
-            restTemplate.postForObject(schedulerCoreBaseUrl + "/internal/schedules/sync", body, String.class);
-        } catch (Exception ex) {
-            log.warn("Sync schedule failed, jobId={}, cron={}", jobId, cron, ex);
-        }
-    }
-
-    private void pauseSchedule(Long jobId) {
-        try {
-            restTemplate.postForObject(schedulerCoreBaseUrl + "/internal/schedules/" + jobId + "/pause", null,
-                    String.class);
-        } catch (Exception ex) {
-            log.warn("Pause schedule failed, jobId={}", jobId, ex);
-        }
-    }
-
-    private void resumeSchedule(Long jobId) {
-        try {
-            restTemplate.postForObject(schedulerCoreBaseUrl + "/internal/schedules/" + jobId + "/resume", null,
-                    String.class);
-        } catch (Exception ex) {
-            log.warn("Resume schedule failed, jobId={}", jobId, ex);
-        }
-    }
-
-    private void deleteSchedule(Long jobId) {
-        try {
-            restTemplate.postForObject(schedulerCoreBaseUrl + "/internal/schedules/" + jobId + "/delete", null,
-                    String.class);
-        } catch (Exception ex) {
-            log.warn("Delete schedule failed, jobId={}", jobId, ex);
-        }
-    }
-
-    private void validateCron(String cron) {
-        if (cron == null || cron.isBlank()) {
-            throw new IllegalArgumentException("cron is required");
-        }
-        if (!CronExpression.isValidExpression(cron)) {
-            throw new IllegalArgumentException("invalid cron expression: " + cron);
-        }
+        return jdbcTemplate.update("DELETE FROM job_info WHERE id = ?", id);
     }
 }

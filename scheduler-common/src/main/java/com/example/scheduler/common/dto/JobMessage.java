@@ -2,26 +2,48 @@ package com.example.scheduler.common.dto;
 
 public class JobMessage {
 
+    private Long logId;
     private Long jobId;
     private String handlerName;
     private String param;
-    private Integer retry;
+    private Integer timeoutSeconds;
+    private Integer maxRetry;
     private Integer attempt;
     private Integer shardIndex;
     private Integer shardTotal;
+    private Long triggerTimeMillis;
 
     public JobMessage() {
     }
 
-    public JobMessage(Long jobId, String handlerName, String param, Integer retry, Integer attempt, Integer shardIndex,
-            Integer shardTotal) {
+    public JobMessage(Long logId,
+                      Long jobId,
+                      String handlerName,
+                      String param,
+                      Integer timeoutSeconds,
+                      Integer maxRetry,
+                      Integer attempt,
+                      Integer shardIndex,
+                      Integer shardTotal,
+                      Long triggerTimeMillis) {
+        this.logId = logId;
         this.jobId = jobId;
         this.handlerName = handlerName;
         this.param = param;
-        this.retry = retry;
+        this.timeoutSeconds = timeoutSeconds;
+        this.maxRetry = maxRetry;
         this.attempt = attempt;
         this.shardIndex = shardIndex;
         this.shardTotal = shardTotal;
+        this.triggerTimeMillis = triggerTimeMillis;
+    }
+
+    public Long getLogId() {
+        return logId;
+    }
+
+    public void setLogId(Long logId) {
+        this.logId = logId;
     }
 
     public Long getJobId() {
@@ -48,12 +70,20 @@ public class JobMessage {
         this.param = param;
     }
 
-    public Integer getRetry() {
-        return retry;
+    public Integer getTimeoutSeconds() {
+        return timeoutSeconds;
     }
 
-    public void setRetry(Integer retry) {
-        this.retry = retry;
+    public void setTimeoutSeconds(Integer timeoutSeconds) {
+        this.timeoutSeconds = timeoutSeconds;
+    }
+
+    public Integer getMaxRetry() {
+        return maxRetry;
+    }
+
+    public void setMaxRetry(Integer maxRetry) {
+        this.maxRetry = maxRetry;
     }
 
     public Integer getAttempt() {
@@ -78,5 +108,13 @@ public class JobMessage {
 
     public void setShardTotal(Integer shardTotal) {
         this.shardTotal = shardTotal;
+    }
+
+    public Long getTriggerTimeMillis() {
+        return triggerTimeMillis;
+    }
+
+    public void setTriggerTimeMillis(Long triggerTimeMillis) {
+        this.triggerTimeMillis = triggerTimeMillis;
     }
 }

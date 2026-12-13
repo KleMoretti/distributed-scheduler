@@ -1,15 +1,28 @@
 package com.example.scheduler.api;
 
 import java.time.LocalDateTime;
+import java.util.function.Consumer;
 
 public class JobContext {
 
+    private Long logId;
     private Long jobId;
     private String workerId;
     private LocalDateTime startTime;
+    private Integer timeoutSeconds;
     private Integer attempt;
     private Integer shardIndex;
     private Integer shardTotal;
+    private Consumer<String> progressReporter = msg -> {
+    };
+
+    public Long getLogId() {
+        return logId;
+    }
+
+    public void setLogId(Long logId) {
+        this.logId = logId;
+    }
 
     public Long getJobId() {
         return jobId;
@@ -35,6 +48,14 @@ public class JobContext {
         this.startTime = startTime;
     }
 
+    public Integer getTimeoutSeconds() {
+        return timeoutSeconds;
+    }
+
+    public void setTimeoutSeconds(Integer timeoutSeconds) {
+        this.timeoutSeconds = timeoutSeconds;
+    }
+
     public Integer getAttempt() {
         return attempt;
     }
@@ -57,5 +78,16 @@ public class JobContext {
 
     public void setShardTotal(Integer shardTotal) {
         this.shardTotal = shardTotal;
+    }
+
+    public void setProgressReporter(Consumer<String> progressReporter) {
+        this.progressReporter = progressReporter != null ? progressReporter : msg -> {
+        };
+    }
+
+    public void reportProgress(String message) {
+        if (message != null && !message.isBlank()) {
+            progressReporter.accept(message);
+        }
     }
 }

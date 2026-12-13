@@ -1,7 +1,7 @@
 package com.example.scheduler.admin.entity;
 
-import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 
 import java.time.LocalDateTime;
@@ -30,6 +30,8 @@ public class JobInfo {
     @Min(1)
     private Integer shardTotal;
 
+    private Long nextTriggerTime;
+    private String misfireStrategy;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
 
@@ -103,6 +105,22 @@ public class JobInfo {
 
     public void setShardTotal(Integer shardTotal) {
         this.shardTotal = shardTotal;
+    }
+
+    public Long getNextTriggerTime() {
+        return nextTriggerTime;
+    }
+
+    public void setNextTriggerTime(Long nextTriggerTime) {
+        this.nextTriggerTime = nextTriggerTime;
+    }
+
+    public String getMisfireStrategy() {
+        return misfireStrategy;
+    }
+
+    public void setMisfireStrategy(String misfireStrategy) {
+        this.misfireStrategy = misfireStrategy;
     }
 
     public LocalDateTime getCreateTime() {

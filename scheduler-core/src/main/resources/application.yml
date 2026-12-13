@@ -5,7 +5,7 @@ spring:
   application:
     name: scheduler-core
   datasource:
-    url: jdbc:mysql://localhost:3306/distributed_scheduler?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
+    url: jdbc:mysql://localhost:3306/distributed_scheduler?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
     username: root
     password: root
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -18,8 +18,8 @@ spring:
     port: 5672
     username: guest
     password: guest
-  quartz:
-    job-store-type: memory
+    publisher-confirm-type: correlated
+    publisher-returns: true
 
 scheduler:
   rabbit:
@@ -27,8 +27,29 @@ scheduler:
     route-key: scheduler.job.route
     queue: scheduler.job.queue
     retry-exchange: scheduler.job.retry.exchange
-    retry-route-key: scheduler.job.retry.route
-    retry-queue: scheduler.job.retry.queue
+    retry-5s-queue: scheduler.job.retry.5s.queue
+    retry-5s-route-key: scheduler.job.retry.5s
+    retry-5s-delay-ms: 5000
+    retry-15s-queue: scheduler.job.retry.15s.queue
+    retry-15s-route-key: scheduler.job.retry.15s
+    retry-15s-delay-ms: 15000
+    retry-60s-queue: scheduler.job.retry.60s.queue
+    retry-60s-route-key: scheduler.job.retry.60s
+    retry-60s-delay-ms: 60000
+  engine:
+    enabled: true
+    pre-read-interval-ms: 1000
+    pre-read-window-ms: 5000
+    pre-read-batch-size: 500
+    misfire-threshold-ms: 5000
+    wheel-tick-ms: 100
+    wheel-ticks-per-wheel: 60
+    outbox-relay-interval-ms: 5000
+    outbox-max-retry: 8
+    outbox-batch-size: 200
+    zombie-reap-interval-ms: 15000
+    zombie-grace-period-ms: 30000
+    waiting-orphan-grace-ms: 60000
   callback:
     host: 0.0.0.0
     port: 19090

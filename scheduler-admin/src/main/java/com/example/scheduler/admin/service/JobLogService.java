@@ -2,6 +2,7 @@ package com.example.scheduler.admin.service;
 
 import com.example.scheduler.admin.dto.PageResult;
 import com.example.scheduler.admin.entity.JobLog;
+import com.example.scheduler.common.constant.JobLogStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -19,7 +20,12 @@ public class JobLogService {
         this.jdbcTemplate = jdbcTemplate;
     }
 
-    public PageResult<JobLog> page(Long jobId, LocalDateTime startTime, LocalDateTime endTime, int page, int size) {
+    public PageResult<JobLog> page(Long jobId,
+                                   Integer status,
+                                   LocalDateTime startTime,
+                                   LocalDateTime endTime,
+                                   int page,
+                                   int size) {
         int safePage = Math.max(page, 1);
         int safeSize = Math.max(size, 1);
         int offset = (safePage - 1) * safeSize;
@@ -30,6 +36,10 @@ public class JobLogService {
         if (jobId != null) {
             whereSql.append(" AND job_id = ? ");
             args.add(jobId);
+        }
+        if (status != null) {
+            whereSql.append(" AND status = ? ");
+            args.add(status);
         }
         if (startTime != null) {
             whereSql.append(" AND start_time >= ? ");
@@ -47,20 +57,29 @@ public class JobLogService {
         queryArgs.add(safeSize);
         queryArgs.add(offset);
 
-        String listSql = "SELECT id, job_id, worker, start_time, end_time, status, message FROM job_log"
-            + whereSql
-            + " ORDER BY id DESC LIMIT ? OFFSET ?";
+        String listSql = "SELECT id, job_id, worker, shard_index, shard_total, attempt, trigger_time, "
+                + "start_time, start_time_ms, end_time, status, version, message FROM job_log"
+                + whereSql
+                + " ORDER BY id DESC LIMIT ? OFFSET ?";
 
         List<JobLog> records = jdbcTemplate.query(listSql, (rs, rowNum) -> {
             JobLog log = new JobLog();
             log.setId(rs.getLong("id"));
             log.setJobId(rs.getLong("job_id"));
             log.setWorker(rs.getString("worker"));
+            log.setShardIndex(rs.getInt("shard_index"));
+            log.setShardTotal(rs.getInt("shard_total"));
+            log.setAttempt(rs.getInt("attempt"));
+            log.setTriggerTime(rs.getLong("trigger_time"));
             Timestamp start = rs.getTimestamp("start_time");
             Timestamp end = rs.getTimestamp("end_time");
             log.setStartTime(start == null ? null : start.toLocalDateTime());
+            log.setStartTimeMs(rs.getLong("start_time_ms"));
             log.setEndTime(end == null ? null : end.toLocalDateTime());
-            log.setStatus(rs.getInt("status"));
+            int statusCode = rs.getInt("status");
+            log.setStatus(statusCode);
+            log.setStatusLabel(JobLogStatus.labelOf(statusCode));
+            log.setVersion(rs.getInt("version"));
             log.setMessage(rs.getString("message"));
             return log;
         }, queryArgs.toArray());

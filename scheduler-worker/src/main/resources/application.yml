@@ -5,7 +5,7 @@ spring:
   application:
     name: scheduler-worker
   datasource:
-    url: jdbc:mysql://localhost:3306/distributed_scheduler?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
+    url: jdbc:mysql://localhost:3306/distributed_scheduler?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
     username: root
     password: root
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -18,6 +18,7 @@ spring:
     port: 5672
     username: guest
     password: guest
+    publisher-confirm-type: correlated
 
 scheduler:
   rabbit:
@@ -25,12 +26,30 @@ scheduler:
     route-key: scheduler.job.route
     queue: scheduler.job.queue
     retry-exchange: scheduler.job.retry.exchange
-    retry-route-key: scheduler.job.retry.route
-    retry-queue: scheduler.job.retry.queue
-    retry-delay-ms: 10000
+    retry-5s-queue: scheduler.job.retry.5s.queue
+    retry-5s-route-key: scheduler.job.retry.5s
+    retry-5s-delay-ms: 5000
+    retry-15s-queue: scheduler.job.retry.15s.queue
+    retry-15s-route-key: scheduler.job.retry.15s
+    retry-15s-delay-ms: 15000
+    retry-60s-queue: scheduler.job.retry.60s.queue
+    retry-60s-route-key: scheduler.job.retry.60s
+    retry-60s-delay-ms: 60000
+    confirm-timeout-ms: 5000
+    consumer-concurrency: 4
+    consumer-max-concurrency: 16
+    prefetch-count: 2
   worker:
     id: worker-1
     address: 127.0.0.1:8082
+    heartbeat-ttl-ms: 30000
+    graceful-shutdown-timeout-seconds: 30
+    exec-core-pool-size: 8
+    exec-max-pool-size: 32
+    exec-queue-capacity: 64
   callback:
     host: 127.0.0.1
     port: 19090
+    low-water-mark-bytes: 8388608
+    high-water-mark-bytes: 33554432
+    buffer-capacity: 4096
