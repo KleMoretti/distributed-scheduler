@@ -8,6 +8,7 @@ import com.example.scheduler.core.engine.TimeWheelScheduleEngine;
 import com.example.scheduler.core.outbox.OutboxService;
 import com.example.scheduler.core.producer.JobProducer;
 import org.awaitility.Awaitility;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.core.AmqpAdmin;
@@ -28,7 +29,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -43,7 +46,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class RealMiddlewareIntegrationIT {
 
     @Container
-    static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.4.0")
+    static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.4")
             .withDatabaseName("distributed_scheduler")
             .withUsername("root")
             .withPassword("root");
@@ -51,6 +54,7 @@ class RealMiddlewareIntegrationIT {
     @Container
     static final RabbitMQContainer RABBITMQ = new RabbitMQContainer("rabbitmq:3.13-management");
 
+    private DriverManagerDataSource dataSource;
     private JdbcTemplate jdbcTemplate;
     private DataSourceTransactionManager txManager;
     private CachingConnectionFactory connectionFactory;
@@ -59,12 +63,12 @@ class RealMiddlewareIntegrationIT {
 
     @BeforeEach
     void setUp() throws Exception {
-        DriverManagerDataSource ds = new DriverManagerDataSource(
+        dataSource = new DriverManagerDataSource(
                 MYSQL.getJdbcUrl() + "?useUnicode=true&characterEncoding=utf8&rewriteBatchedStatements=true",
                 MYSQL.getUsername(),
                 MYSQL.getPassword());
-        jdbcTemplate = new JdbcTemplate(ds);
-        txManager = new DataSourceTransactionManager(ds);
+        jdbcTemplate = new JdbcTemplate(dataSource);
+        txManager = new DataSourceTransactionManager(dataSource);
 
         String schema = Files.readString(Path.of("../sql/schema.sql"));
         for (String stmt : schema.split(";")) {
@@ -138,6 +142,31 @@ class RealMiddlewareIntegrationIT {
         }
     }
 
+    private static String cronFarFrom(long nowMs) {
+        LocalDateTime dt = LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMs), ZoneId.systemDefault());
+        int targetMinute = (dt.getMinute() + 30) % 60;
+        return String.format("0 %d * * * *", targetMinute);
+    }
+
+    @Test
+    void flywayBaselineVersion2SucceedsOnSchemaSqlPreloadedMysql() {
+        try {
+            jdbcTemplate.execute("DROP TABLE IF EXISTS flyway_schema_history");
+            Flyway flyway = Flyway.configure()
+                    .dataSource(dataSource)
+                    .baselineOnMigrate(true)
+                    .baselineVersion("2")
+                    .locations("classpath:db/migration")
+                    .load();
+            var result = flyway.migrate();
+            assertThat(result.success).isTrue();
+            assertThat(flyway.info().current()).isNotNull();
+            assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("2");
+        } finally {
+            connectionFactory.destroy();
+        }
+    }
+
     @Test
     void realMysqlSkipLockedAndOutboxPublisherConfirmAchieveZeroDuplicatesAndAllSent() throws Exception {
         OutboxService outboxService = new OutboxService(jdbcTemplate, rabbitProps);
@@ -147,13 +176,14 @@ class RealMiddlewareIntegrationIT {
         engineProps.setPreReadBatchSize(60);
 
         long now = System.currentTimeMillis();
+        String cron = cronFarFrom(now);
         Timestamp ts = Timestamp.valueOf(LocalDateTime.now());
         for (int i = 0; i < 100; i++) {
             jdbcTemplate.update(
                     "INSERT INTO job_info(job_name, cron, handler_name, param, status, retry_count, timeout, "
                             + "shard_total, next_trigger_time, misfire_strategy, create_time, update_time) "
                             + "VALUES(?,?,?,?,1,0,10,1,?,'FIRE_ONCE',?,?)",
-                    "it-job-" + i, "0 0/1 * * * *", "emailJob", "p-" + i, now - 200, ts, ts);
+                    "it-job-" + i, cron, "emailJob", "p-" + i, now - 200, ts, ts);
         }
 
         TimeWheelScheduleEngine core1 = new TimeWheelScheduleEngine(
