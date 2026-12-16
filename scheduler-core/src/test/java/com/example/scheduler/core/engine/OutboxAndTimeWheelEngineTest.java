@@ -23,7 +23,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -94,19 +96,26 @@ class OutboxAndTimeWheelEngineTest {
         }).when(rabbitTemplate).convertAndSend(anyString(), anyString(), anyString(), any(CorrelationData.class));
     }
 
+    private static String cronFarFrom(long nowMs) {
+        LocalDateTime dt = LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMs), ZoneId.systemDefault());
+        int targetMinute = (dt.getMinute() + 30) % 60;
+        return String.format("0 %d * * * *", targetMinute);
+    }
+
     @Test
     void dualCoreInstancesCompeteFor500JobsWithSkipLockedAndZeroDuplicates() throws Exception {
         Set<String> published = ConcurrentHashMap.newKeySet();
         stubRabbitAck(published, new AtomicBoolean(true));
 
         long now = System.currentTimeMillis();
+        String cron = cronFarFrom(now);
         Timestamp ts = Timestamp.valueOf(LocalDateTime.now());
         for (int i = 0; i < 500; i++) {
             jdbcTemplate.update(
                     "INSERT INTO job_info(job_name, cron, handler_name, param, status, retry_count, timeout, "
                             + "shard_total, next_trigger_time, misfire_strategy, create_time, update_time) "
                             + "VALUES(?,?,?,?,1,0,10,1,?,'FIRE_ONCE',?,?)",
-                    "job-" + i, "0 0/1 * * * *", "emailJob", "p-" + i, now - 500, ts, ts);
+                    "job-" + i, cron, "emailJob", "p-" + i, now - 500, ts, ts);
         }
 
         TimeWheelScheduleEngine core1 = new TimeWheelScheduleEngine(
@@ -166,8 +175,8 @@ class OutboxAndTimeWheelEngineTest {
         jdbcTemplate.update(
                 "INSERT INTO job_info(job_name, cron, handler_name, param, status, retry_count, timeout, "
                         + "shard_total, next_trigger_time, misfire_strategy, create_time, update_time) "
-                        + "VALUES('wheel-job','0 0/1 * * * *','emailJob','',1,0,10,2,?,'FIRE_ONCE',?,?)",
-                scheduledAt, ts, ts);
+                        + "VALUES('wheel-job',?,'emailJob','',1,0,10,2,?,'FIRE_ONCE',?,?)",
+                cronFarFrom(now), scheduledAt, ts, ts);
 
         TimeWheelScheduleEngine engine = new TimeWheelScheduleEngine(
                 jdbcTemplate, txManager, outboxService, jobProducer, engineProperties);
@@ -204,8 +213,8 @@ class OutboxAndTimeWheelEngineTest {
         jdbcTemplate.update(
                 "INSERT INTO job_info(job_name, cron, handler_name, param, status, retry_count, timeout, "
                         + "shard_total, next_trigger_time, misfire_strategy, create_time, update_time) "
-                        + "VALUES('outage-job','0 0/1 * * * *','emailJob','',1,0,10,1,?,'FIRE_ONCE',?,?)",
-                now - 100L, ts, ts);
+                        + "VALUES('outage-job',?,'emailJob','',1,0,10,1,?,'FIRE_ONCE',?,?)",
+                cronFarFrom(now), now - 100L, ts, ts);
 
         TimeWheelScheduleEngine engine = new TimeWheelScheduleEngine(
                 jdbcTemplate, txManager, outboxService, jobProducer, engineProperties);
@@ -315,18 +324,19 @@ class OutboxAndTimeWheelEngineTest {
         stubRabbitAck(published, new AtomicBoolean(true));
 
         long now = System.currentTimeMillis();
+        String cron = cronFarFrom(now);
         Timestamp ts = Timestamp.valueOf(LocalDateTime.now());
         // Overdue by 60s (> misfireThreshold 5s)
         jdbcTemplate.update(
                 "INSERT INTO job_info(id, job_name, cron, handler_name, param, status, retry_count, timeout, "
                         + "shard_total, next_trigger_time, misfire_strategy, create_time, update_time) "
-                        + "VALUES(20,'misfire-ignore','0 0/5 * * * *','emailJob','',1,0,10,1,?,'IGNORE',?,?)",
-                now - 60_000L, ts, ts);
+                        + "VALUES(20,'misfire-ignore',?,'emailJob','',1,0,10,1,?,'IGNORE',?,?)",
+                cron, now - 60_000L, ts, ts);
         jdbcTemplate.update(
                 "INSERT INTO job_info(id, job_name, cron, handler_name, param, status, retry_count, timeout, "
                         + "shard_total, next_trigger_time, misfire_strategy, create_time, update_time) "
-                        + "VALUES(21,'misfire-fire','0 0/5 * * * *','emailJob','',1,0,10,1,?,'FIRE_ONCE',?,?)",
-                now - 60_000L, ts, ts);
+                        + "VALUES(21,'misfire-fire',?,'emailJob','',1,0,10,1,?,'FIRE_ONCE',?,?)",
+                cron, now - 60_000L, ts, ts);
 
         TimeWheelScheduleEngine engine = new TimeWheelScheduleEngine(
                 jdbcTemplate, txManager, outboxService, jobProducer, engineProperties);
@@ -362,8 +372,8 @@ class OutboxAndTimeWheelEngineTest {
         jdbcTemplate.update(
                 "INSERT INTO job_info(job_name, app_name, cron, handler_name, param, status, retry_count, timeout, "
                         + "shard_total, next_trigger_time, misfire_strategy, create_time, update_time) "
-                        + "VALUES('app-job','unknown-app','0 0/1 * * * *','emailJob','',1,0,10,1,?,'FIRE_ONCE',?,?)",
-                now - 100L, ts, ts);
+                        + "VALUES('app-job','unknown-app',?,'emailJob','',1,0,10,1,?,'FIRE_ONCE',?,?)",
+                cronFarFrom(now), now - 100L, ts, ts);
 
         TimeWheelScheduleEngine engine = new TimeWheelScheduleEngine(
                 jdbcTemplate, txManager, outboxService, jobProducer, engineProperties);

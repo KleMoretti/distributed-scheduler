@@ -18,6 +18,7 @@ spring:
   flyway:
     enabled: ${FLYWAY_ENABLED:true}
     baseline-on-migrate: true
+    baseline-version: ${FLYWAY_BASELINE_VERSION:2}
     locations: classpath:db/migration
   data:
     redis:
